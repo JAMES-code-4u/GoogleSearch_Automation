@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+.venv/
+venv/
+ENV/
+
+# Build artifacts & executables
+build/
+dist/
+*.spec.bak
+*.zip
+*.tar.gz
+
+# Reports and temporary files
+reports/
+*.log
+
+# IDE & Editor files
+.vscode/
+.idea/
+.gemini/
