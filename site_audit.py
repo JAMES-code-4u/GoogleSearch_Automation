@@ -38,6 +38,47 @@ MAX_PAGE_SECONDS = 300
 MAX_PROXY_ATTEMPTS = 10
 
 
+def normalize_target(raw_url: str | None = None) -> dict:
+    """Normalize any user-supplied target URL into root, hosts, token, and base URL."""
+    raw = (raw_url or "").strip()
+    if not raw:
+        raw = BASE_URL
+    if not raw.startswith("http://") and not raw.startswith("https://"):
+        raw = "https://" + raw
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            host = "corporateactions.in"
+            raw = "https://corporateactions.in/"
+            parsed = urlparse(raw)
+    except Exception:
+        host = "corporateactions.in"
+        raw = "https://corporateactions.in/"
+        parsed = urlparse(raw)
+
+    scheme = parsed.scheme or "https"
+    root = host[4:] if host.startswith("www.") else host
+    token = root.split(".")[0] if "." in root else root
+
+    allowed = [host, root]
+    if not host.startswith("www."):
+        allowed.append("www." + host)
+    if "corporateactions" in root:
+        allowed.extend(["corporateactions.ai", "corporateactions.in"])
+
+    base_url = f"{scheme}://{parsed.netloc or host}/"
+
+    return {
+        "url": raw,
+        "base_url": base_url,
+        "host": host,
+        "root": root,
+        "token": token,
+        "allowed_hosts": list(set(allowed)),
+    }
+
+
 class AuditStopped(Exception):
     """Raised inside a worker when the user pressed Stop."""
 
@@ -131,15 +172,15 @@ def get_window_layout(worker_idx: int, total_workers: int = 5) -> tuple[int, int
     return x, y, win_w, win_h
 
 
-def is_allowed_site(url: str) -> bool:
-    """Accept corporateactions.ai and corporateactions.in and their subdomains."""
+def is_allowed_site(url: str, allowed_hosts: list[str] | None = None) -> bool:
+    """Accept the target website, its root domain, and any of its subdomains."""
     try:
         parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
         host = (parsed.hostname or "").lower()
-        return (
-            parsed.scheme in ("http", "https")
-            and (host in ALLOWED_HOSTS or any(host.endswith("." + h) for h in ALLOWED_HOSTS))
-        )
+        targets = allowed_hosts if allowed_hosts else ALLOWED_HOSTS
+        return host in targets or any(host.endswith("." + h) for h in targets)
     except Exception:
         return False
 
@@ -213,13 +254,35 @@ def is_google_internal_host(host: str) -> bool:
 
 
 # In-memory snapshot of the WHOLE window (nothing is written to disk).
-# Finds corporateactions.ai anywhere in the results using every signal Google uses:
+# Finds the targeted website anywhere in the results using every signal Google uses:
 #   1. link destinations (href / data-href / data-url / ping, Google /url?q= / url= / adurl= decoded)
-#   2. green breadcrumb / cite text such as "corporateactions.ai › pricing"
+#   2. green breadcrumb / cite text such as "example.com › pricing"
 # The chosen element is tagged data-ca-target="1" so Playwright can scroll to and click it.
-_SNAPSHOT_JS = r"""(excluded) => {
-    const TARGETS = ['corporateactions.ai', 'corporateactions.in'];
-    const BREADCRUMB = /(?:https?:\/\/)?(?:www\.)?corporateactions\.(?:ai|in)\b/i;
+_SNAPSHOT_JS = r"""(arg) => {
+    let excluded = [];
+    let targets = ['corporateactions.ai', 'corporateactions.in'];
+    let targetRoot = 'corporateactions.in';
+    let targetToken = 'corporateactions';
+    let baseUrl = 'https://corporateactions.in/';
+
+    if (Array.isArray(arg)) {
+        excluded = arg;
+    } else if (arg && typeof arg === 'object') {
+        excluded = arg.excluded || [];
+        if (arg.targets && arg.targets.length) targets = arg.targets;
+        if (arg.targetRoot) targetRoot = arg.targetRoot;
+        if (arg.targetToken) targetToken = arg.targetToken;
+        if (arg.baseUrl) baseUrl = arg.baseUrl;
+    }
+
+    const TARGETS = targets.map(t => t.toLowerCase());
+    const ROOT = targetRoot || TARGETS[0].replace(/^www\./, '');
+    const TOKEN = targetToken || ROOT.split('.')[0];
+    const ESC_ROOT = ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const ESC_TOKEN = TOKEN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+    const BREADCRUMB = new RegExp('(?:https?:\\/\\/)?(?:www\\.)?' + ESC_ROOT + '\\b', 'i');
+    const TOKEN_RE = new RegExp('\\b' + ESC_TOKEN + '\\b', 'i');
     const vh = window.innerHeight, vw = window.innerWidth;
 
     const isGoogle = (h) => /(^|\.)google\.[a-z.]+$/i.test(h);
@@ -233,7 +296,8 @@ _SNAPSHOT_JS = r"""(excluded) => {
         for (const raw of raws) {
             let u;
             try { u = new URL(raw, location.href); } catch (e) { continue; }
-            if (isGoogle(u.hostname.toLowerCase())) {
+            const h = u.hostname.toLowerCase();
+            if (isGoogle(h)) {
                 for (const k of ['url', 'q', 'adurl', 'u', 'target']) {
                     const v = u.searchParams.get(k);
                     if (v && /^https?:/i.test(v)) return v;
@@ -276,21 +340,20 @@ _SNAPSHOT_JS = r"""(excluded) => {
         const view = inView(el);
         if (view) visibleLinks++;
         const dest = destOf(el);
-        if (!dest || !isTarget(hostOf(dest)) || excluded.includes(dest)) continue;
+        if (!dest || !isTarget(hostOf(dest)) || (excluded && excluded.includes(dest))) continue;
         cands.push({ el, dest, view, title: !!el.querySelector('h3, [role="heading"]'), method: 'link' });
     }
 
-    // Signal 2: breadcrumb / cite / span text naming the site -> that result's own title link
+    // Signal 2: breadcrumb / cite / span text naming the target site
     if (!cands.length) {
         for (const el of document.querySelectorAll('cite, span, div, p, a, h3')) {
             const txt = (el.textContent || '').trim();
-            if (txt.length > 250 || !BREADCRUMB.test(txt) || !rendered(el)) continue;
+            if (txt.length > 250 || (!BREADCRUMB.test(txt) && !TOKEN_RE.test(txt)) || !rendered(el)) continue;
             let link = el.closest('a[href], [data-href], [role="link"]');
             if (!link) {
                 link = el.querySelector('a[href], [data-href], [role="link"]');
             }
             if (!link) {
-                // Walk up to the container holding a title link
                 let node = el.parentElement;
                 for (let i = 0; node && i < 10 && !link; i++, node = node.parentElement) {
                     const titled = Array.from(node.querySelectorAll('a[href], [data-href], [role="link"]'))
@@ -303,15 +366,13 @@ _SNAPSHOT_JS = r"""(excluded) => {
             if (!rendered(targetEl)) continue;
             const dest = link ? destOf(link) : '';
             const h = hostOf(dest);
-            if (h && !isGoogle(h) && !isTarget(h)) continue;   // breadcrumb belongs to a different site's link
-            const targetDomain = txt.toLowerCase().includes('.in') ? 'https://corporateactions.in/' : 'https://corporateactions.ai/';
-            const finalDest = isTarget(h) ? dest : targetDomain;
-            if (excluded.includes(finalDest) && isTarget(h)) continue;
+            if (h && !isGoogle(h) && !isTarget(h)) continue;
+            const finalDest = isTarget(h) ? dest : baseUrl;
+            if (excluded && excluded.includes(finalDest) && isTarget(h)) continue;
             cands.push({ el: targetEl, dest: finalDest, view: inView(targetEl), title: true, method: 'breadcrumb' });
         }
     }
 
-    // Prefer: on screen > title link > first in page order
     cands.sort((a, b) => (b.view - a.view) || (b.title - a.title));
     const hit = cands[0] || null;
     if (hit) hit.el.setAttribute('data-ca-target', '1');
@@ -319,7 +380,7 @@ _SNAPSHOT_JS = r"""(excluded) => {
     let mentions = [];
     if (!hit) {
         const body = (document.body && document.body.innerText) || '';
-        const re = /corporateactions/ig;
+        const re = new RegExp(ESC_TOKEN, 'ig');
         let m;
         while ((m = re.exec(body)) && mentions.length < 3) {
             mentions.push(body.slice(Math.max(0, m.index - 40), m.index + 50).replace(/\s+/g, ' '));
@@ -381,28 +442,45 @@ def wait_for_results_loaded(page, timeout_ms: int = 20000) -> bool:
     return has_results
 
 
-def _snapshot(page, excluded_list):
+def _snapshot(page, excluded_list, target_info: dict | None = None):
+    t_info = target_info or normalize_target(BASE_URL)
+    payload = {
+        "excluded": list(excluded_list or []),
+        "targets": t_info.get("allowed_hosts", ALLOWED_HOSTS),
+        "targetRoot": t_info.get("root", "corporateactions.in"),
+        "targetToken": t_info.get("token", "corporateactions"),
+        "baseUrl": t_info.get("base_url", BASE_URL),
+    }
     for _ in range(3):
         try:
-            return page.evaluate(_SNAPSHOT_JS, excluded_list)
+            return page.evaluate(_SNAPSHOT_JS, payload)
         except Exception:
             page.wait_for_timeout(700)  # DOM was mid-navigation/re-render; retry
     return {"found": False, "dest": "", "inView": False, "method": "", "candidates": 0,
             "visibleLinks": 0, "mentions": [], "scrollY": 0, "atBottom": True}
 
 
-def scan_results_for_target(page, say_fn, label: str, excluded: set | None = None, max_snapshots: int = 40):
+def scan_results_for_target(
+    page,
+    say_fn,
+    label: str,
+    excluded: set | None = None,
+    max_snapshots: int = 40,
+    target_info: dict | None = None,
+):
     """
     Snapshot #1 is taken as soon as the results have loaded (before any scroll);
     then one snapshot after EVERY scroll until the end of the results.
 
-    Every snapshot scans the whole window, so if corporateactions.ai appears
+    Every snapshot scans the whole window, so if the target website appears
     anywhere in the results (on screen or not) it is returned immediately and
     the caller scrolls to it and clicks it.
 
     Returns (destination_url, snapshot_number) or None.
     """
     excluded_list = list(excluded or [])
+    t_info = target_info or normalize_target(BASE_URL)
+    t_name = t_info.get("root", "target website")
     try:
         page.evaluate("() => window.scrollTo(0, 0)")
         page.wait_for_timeout(300)
@@ -412,7 +490,7 @@ def scan_results_for_target(page, say_fn, label: str, excluded: set | None = Non
     stalled = 0
     snap = None
     for snap_no in range(1, max_snapshots + 1):
-        snap = _snapshot(page, excluded_list)
+        snap = _snapshot(page, excluded_list, target_info=t_info)
         when = "after load, before scrolling" if snap_no == 1 else f"after scroll #{snap_no - 1}"
         if snap["found"]:
             where = "on screen" if snap["inView"] else "in the window (off-screen, will scroll to it)"
@@ -425,7 +503,7 @@ def scan_results_for_target(page, say_fn, label: str, excluded: set | None = Non
         if snap["atBottom"]:
             # Allow lazy-loaded results to appear, then check once more
             page.wait_for_timeout(1500)
-            snap = _snapshot(page, excluded_list)
+            snap = _snapshot(page, excluded_list, target_info=t_info)
             if snap["found"]:
                 say_fn(f"{label} 📸 Snapshot #{snap_no + 1} (bottom, after lazy load): TARGET FOUND via "
                        f"{snap['method']} → {snap['dest']}")
@@ -445,31 +523,33 @@ def scan_results_for_target(page, say_fn, label: str, excluded: set | None = Non
             stalled = 0
 
     if snap and snap.get("mentions"):
-        say_fn(f"{label} ℹ️ Page text mentions 'corporateactions' but no result links to it: "
+        say_fn(f"{label} ℹ️ Page text mentions '{t_name}' but no result links to it: "
                + " | ".join(f"…{m}…" for m in snap["mentions"]))
     return None
 
 
 def open_marked_target(page, context, dest: str | None = None, referer: str | None = None,
-                       say_fn=None, wait_s: float = 15.0):
+                       say_fn=None, wait_s: float = 15.0, target_info: dict | None = None):
     """
     Scroll to and click the element tagged by the last snapshot. Returns the page
-    showing corporateactions.ai (same tab or new tab).
+    showing the target website (same tab or new tab).
 
     Compulsory visit: if the click is intercepted or Google does not navigate,
     it retries with a DOM click and finally opens `dest` directly (with the
     Google results page as referer).
     """
     say = say_fn or (lambda _m: None)
+    t_info = target_info or normalize_target(dest or BASE_URL)
+    allowed = t_info.get("allowed_hosts", ALLOWED_HOSTS)
     el = page.locator("[data-ca-target='1']").first
     pages_before = list(context.pages)
 
     def reached():
         for p in context.pages:
-            if p not in pages_before and is_allowed_site(p.url or ""):
+            if p not in pages_before and is_allowed_site(p.url or "", allowed):
                 p.bring_to_front()
                 return p
-        if is_allowed_site(page.url or ""):
+        if is_allowed_site(page.url or "", allowed):
             return page
         return None
 
@@ -521,13 +601,13 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
                 pass
 
     # 3) Compulsory: open the target directly
-    if dest and is_allowed_site(dest):
+    if dest and is_allowed_site(dest, allowed):
         say(f"    click did not navigate — opening {dest} directly")
         try:
             page.goto(dest, referer=referer, wait_until="domcontentloaded", timeout=35000)
         except Exception:
             pass
-        if is_allowed_site(page.url or ""):
+        if is_allowed_site(page.url or "", allowed):
             return page
     return None
 
@@ -589,9 +669,12 @@ def _execute_worker_task(
     stop_event: threading.Event | None = None,
     topups: list | None = None,
     headless: bool = False,
+    target_info: dict | None = None,
 ) -> bool:
     stop_event = stop_event or threading.Event()
     topups = topups if topups is not None else [0]
+    t_info = target_info or normalize_target(current_task.get("url") or BASE_URL)
+    allowed = t_info.get("allowed_hosts", ALLOWED_HOSTS)
 
     def check_stop():
         if stop_event.is_set():
@@ -720,12 +803,12 @@ def _execute_worker_task(
                         excluded: set[str] = set()
                         for _click_try in range(3):
                             check_stop()
-                            hit = scan_results_for_target(page, say, label, excluded)
+                            hit = scan_results_for_target(page, say, label, excluded, target_info=t_info)
                             if not hit:
                                 break
                             dest, snap_no = hit
                             say(f"{label} 🎯 Clicking {dest} (seen in snapshot #{snap_no})...")
-                            landing = open_marked_target(page, context, dest=dest, referer=search_url, say_fn=say)
+                            landing = open_marked_target(page, context, dest=dest, referer=search_url, say_fn=say, target_info=t_info)
                             if landing is not None:
                                 if landing is not page:
                                     try:
@@ -791,14 +874,14 @@ def _execute_worker_task(
             page.wait_for_timeout(1500)
 
             final_url = page.url
-            if not is_allowed_site(final_url):
+            if not is_allowed_site(final_url, allowed):
                 raise RuntimeError(f"Domain mismatch / external redirect detected: {final_url}")
 
             title = page.title()
             status = 200 if found_site else (response.status if response else "loaded")
 
             links = page.locator("a[href]").evaluate_all("(els) => els.map(a => a.href).filter(Boolean)")
-            same_site_links = [h for h in links if is_allowed_site(h)]
+            same_site_links = [h for h in links if is_allowed_site(h, allowed)]
             button_count = page.locator("button, input[type=button], input[type=submit]").count()
             form_count = page.locator("form").count()
 
@@ -906,7 +989,7 @@ def _execute_worker_task(
                                 continue
 
                             if raw_href.startswith("/"):
-                                curr_h = urlparse(page.url or "").hostname or ALLOWED_HOST
+                                curr_h = urlparse(page.url or "").hostname or t_info["host"]
                                 full_cand = f"https://{curr_h}{raw_href}"
                             elif raw_href.startswith("http"):
                                 full_cand = raw_href
@@ -914,7 +997,7 @@ def _execute_worker_task(
                                 continue
 
                             clean_cand = full_cand.split("#")[0].rstrip("/")
-                            if is_allowed_site(clean_cand) and clean_cand not in visited_wander_urls:
+                            if is_allowed_site(clean_cand, allowed) and clean_cand not in visited_wander_urls:
                                 candidates.append((a, clean_cand, False))
                         except Exception:
                             continue
@@ -1054,6 +1137,7 @@ def ensure_chromium_available(say_fn=None) -> bool:
 
 
 def run_site_audit(
+    target_url: str = "https://corporateactions.in/",
     max_pages: int = 10,
     seconds_per_page: int = 20,
     output_dir: str = "reports",
@@ -1079,6 +1163,10 @@ def run_site_audit(
         raise RuntimeError(
             "No validated free proxies are available. Scrape and validate proxies first."
         )
+
+    # Normalize the targeted website URL
+    target_info = normalize_target(target_url)
+    base_url = target_info["base_url"]
 
     # Reset keyword assignments so every keyword receives a fresh, dedicated unique IP
     if hasattr(proxy_manager, "reset_keyword_assignments"):
@@ -1131,18 +1219,18 @@ def run_site_audit(
     # Prepare keyword tasks if search discovery is enabled
     valid_kws = [k.strip() for k in keywords if k.strip()] if keywords else []
     if search_first and valid_kws:
-        tasks = [{"keyword": kw, "url": BASE_URL} for kw in valid_kws]
+        tasks = [{"keyword": kw, "url": base_url} for kw in valid_kws]
         while len(tasks) < max(concurrent_workers, max_pages):
-            tasks.extend([{"keyword": kw, "url": BASE_URL} for kw in valid_kws])
+            tasks.extend([{"keyword": kw, "url": base_url} for kw in valid_kws])
         tasks = tasks[:max(max_pages, concurrent_workers)]
         say(
             f"Fired multi-worker automation: {concurrent_workers} concurrent "
             f"{'headless browsers' if headless else 'visible windows'} "
-            f"using different Pixel models & unique "
+            f"targeting '{target_info['root']}' ({base_url}) using unique "
             f"{'Indian' if getattr(proxy_manager, 'mode', MODE_LOCAL) == MODE_LOCAL else 'International'} IPs."
         )
     else:
-        tasks = [{"keyword": "", "url": BASE_URL}] * max(max_pages, concurrent_workers)
+        tasks = [{"keyword": "", "url": base_url}] * max(max_pages, concurrent_workers)
 
     ensure_chromium_available(say)
 
@@ -1199,6 +1287,7 @@ def run_site_audit(
                     stop_event=stop_event,
                     topups=topups,
                     headless=headless,
+                    target_info=target_info,
                 )
 
                 task_queue.task_done()

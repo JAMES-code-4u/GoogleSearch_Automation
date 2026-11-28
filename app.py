@@ -144,6 +144,7 @@ class App(tk.Tk):
         self.ip_mode_var = tk.StringVar(value=MODE_LOCAL)
         self.proxy_manager = FreeProxyManager(mode=MODE_LOCAL)
         self._proxy_refreshing = False
+        self.target_url_var = tk.StringVar(value="https://corporateactions.in/")
         self.keywords_var = tk.StringVar(value="corporate actions, ai, financial data")
         self.search_mode_var = tk.BooleanVar(value=True)
         self.search_depth_var = tk.StringVar(value="10")
@@ -458,16 +459,25 @@ class App(tk.Tk):
         self.proxy_box = body.master
 
     def _build_search_card(self, parent):
-        body = self._card(parent, "Search & Discovery", "Keywords are comma-separated; each gets its own IP.")
+        body = self._card(parent, "Search & Discovery", "Enter any target website and search keywords.")
+
+        target_head = tk.Frame(body, bg=C["card"])
+        target_head.pack(fill="x")
+        self._field_label(target_head, "Target Website URL").pack(side="left")
+        self.target_domain_lbl = tk.Label(target_head, text="", bg=C["card"], fg=C["primary"], font=(FONT_SEMI, 8))
+        self.target_domain_lbl.pack(side="right")
+        ttk.Entry(body, textvariable=self.target_url_var).pack(fill="x", pady=(4, 10))
+        self.target_url_var.trace_add("write", lambda *_: self._update_target_display())
 
         kw_head = tk.Frame(body, bg=C["card"])
         kw_head.pack(fill="x")
-        self._field_label(kw_head, "Keywords").pack(side="left")
+        self._field_label(kw_head, "Keywords (comma-separated)").pack(side="left")
         self.kw_count_lbl = tk.Label(kw_head, text="", bg=C["card"], fg=C["primary"], font=(FONT_SEMI, 8))
         self.kw_count_lbl.pack(side="right")
         ttk.Entry(body, textvariable=self.keywords_var).pack(fill="x", pady=(4, 12))
         self.keywords_var.trace_add("write", lambda *_: self._update_kw_count())
         self._update_kw_count()
+        self._update_target_display()
 
         grid = tk.Frame(body, bg=C["card"])
         grid.pack(fill="x")
@@ -687,8 +697,10 @@ class App(tk.Tk):
         self._apply_segment_accent()
         self.mode_help.config(text=MODE_HELP[mode])
         self.proxy_button.config(text=f"Fetch & validate {adj} proxies")
+        target_raw = (self.target_url_var.get() or "").strip() if hasattr(self, "target_url_var") else "corporateactions.in"
+        target_h = urlparse(target_raw if "://" in target_raw else "https://" + target_raw).hostname or "corporateactions.in"
         self.sub_label.config(
-            text=f"corporateactions.in & corporateactions.ai  ·  Multi-window Pixel emulation  ·  Unique {adj} ({tag}) IPs"
+            text=f"{target_h}  ·  Multi-window Pixel emulation  ·  Unique {adj} ({tag}) IPs"
         )
         self.auto_refresh_chk.config(text=f"Auto-refresh {adj} proxies")
         self.card_ip.title_lbl.config(text=f"LATEST {adj.upper()} IP")
@@ -764,6 +776,24 @@ class App(tk.Tk):
 
     # ============================================================ ANALYTICS
 
+    def _update_target_display(self):
+        raw = (self.target_url_var.get() or "").strip()
+        if not raw:
+            raw = "https://corporateactions.in/"
+        if not raw.startswith("http://") and not raw.startswith("https://"):
+            raw = "https://" + raw
+        try:
+            h = urlparse(raw).hostname or "corporateactions.in"
+        except Exception:
+            h = "corporateactions.in"
+        if hasattr(self, "target_domain_lbl"):
+            self.target_domain_lbl.config(text=f"Target: {h}")
+        if hasattr(self, "sub_label"):
+            adj, tag = self._mode_words()
+            self.sub_label.config(
+                text=f"{h}  ·  Multi-window Pixel emulation  ·  Unique {adj} ({tag}) IPs"
+            )
+
     def _update_kw_count(self):
         n = len([k for k in self.keywords_var.get().split(",") if k.strip()])
         self.kw_count_lbl.config(text=f"{n} keyword{'s' if n != 1 else ''}")
@@ -788,7 +818,11 @@ class App(tk.Tk):
 
         # Update counters
         self.metric_searches += 1
-        is_target = any(d in url.lower() for d in ["corporateactions.ai", "corporateactions.in"])
+        target_raw = (self.target_url_var.get() or "").strip()
+        target_h = urlparse(target_raw if "://" in target_raw else "https://" + target_raw).hostname or "corporateactions"
+        target_root = target_h[4:] if target_h.startswith("www.") else target_h
+        target_token = target_root.split(".")[0] if "." in target_root else target_root
+        is_target = target_root.lower() in url.lower() or target_token.lower() in url.lower()
         ok = is_target or "loaded" in res.lower() or "confirmed" in res.lower()
         if ok:
             self.metric_clicks += 1
@@ -961,7 +995,9 @@ class App(tk.Tk):
         def on_rec(row_data):
             self.after(0, self.record_visit_analytic, row_data)
 
+        target_url = (self.target_url_var.get() or "").strip() or "https://corporateactions.in/"
         path = run_site_audit(
+            target_url=target_url,
             max_pages=pages,
             seconds_per_page=seconds,
             output_dir=str(REPORTS),
@@ -1175,9 +1211,10 @@ class App(tk.Tk):
         def ask_on_ui_thread():
             host = urlparse(info["final_url"]).hostname or "(unknown)"
             kw_label = f"Search keyword: '{info['search_keyword']}'\n" if info.get("search_keyword") else ""
+            target_str = (self.target_url_var.get() or "").strip() or "https://corporateactions.in/"
             details = (
                 f"{kw_label}"
-                f"Expected website: corporateactions.ai\n"
+                f"Expected website: {target_str}\n"
                 f"Actual browser URL: {info['final_url']}\n"
                 f"Actual host: {host}\n"
                 f"Page title: {info['title']}\n"
@@ -1186,7 +1223,7 @@ class App(tk.Tk):
                 f"IP mode: {self.proxy_manager.mode_label}\n"
                 f"Verified proxy IP: {info['proxy_ip']} ({info.get('proxy_location', '')})\n"
                 f"Keywords matched: {info.get('keywords_matched', 'None')}\n\n"
-                "Is this the correct CorporateActions.ai page?"
+                f"Is this the correct {target_str} page?"
             )
             answer["confirmed"] = messagebox.askyesno("Confirm website identity", details)
             event.set()

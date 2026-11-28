@@ -20,7 +20,7 @@ from urllib.parse import quote_plus, urlparse, parse_qs, unquote
 from playwright.sync_api import sync_playwright
 
 from proxy_manager import MODE_LOCAL, MODE_INTERNATIONAL, build_search_url, context_geo_kwargs, search_profile
-from site_audit import open_marked_target, scan_results_for_target, wait_for_results_loaded
+from site_audit import open_marked_target, scan_results_for_target, wait_for_results_loaded, normalize_target
 
 TARGET_DOMAINS = ["corporateactions.ai", "corporateactions.in"]
 TARGET_DOMAIN = "corporateactions.ai"
@@ -83,6 +83,7 @@ def handle_captcha_if_present(page, max_wait: int = 120) -> bool:
 
 def run_google_keyword_search(
     keywords: list[str],
+    target_url: str = "https://corporateactions.in/",
     max_pages_per_kw: int = 3,
     click_result: bool = True,
     visible: bool = True,
@@ -90,6 +91,7 @@ def run_google_keyword_search(
     proxy: str | None = None,
     proxy_manager=None,
 ) -> Path:
+    t_info = normalize_target(target_url)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     report_file = REPORTS_DIR / f"keyword_search_report_{stamp}.csv"
@@ -195,7 +197,7 @@ def run_google_keyword_search(
                     wait_for_results_loaded(page)
                     excluded: set[str] = set()
                     for _attempt in range(3):
-                        hit = scan_results_for_target(page, print, label, excluded)
+                        hit = scan_results_for_target(page, print, label, excluded, target_info=t_info)
                         if not hit:
                             break
                         dest, snap_no = hit
@@ -205,7 +207,7 @@ def run_google_keyword_search(
                             found_on_this_page = True
                             break
                         print(f"{label} Clicking {dest} (snapshot #{snap_no})...")
-                        landing = open_marked_target(page, context, dest=dest, referer=current_search_page_url, say_fn=print)
+                        landing = open_marked_target(page, context, dest=dest, referer=current_search_page_url, say_fn=print, target_info=t_info)
                         if landing is None:
                             print(f"{label} Click did not reach the target. Re-loading results...")
                             excluded.add(dest)
@@ -271,7 +273,8 @@ if __name__ == "__main__":
     import argparse
     from proxy_manager import FreeProxyManager
 
-    parser = argparse.ArgumentParser(description="CorporateActions.ai Keyword Discovery & Rank Inspector")
+    parser = argparse.ArgumentParser(description="Keyword Discovery & Rank Inspector")
+    parser.add_argument("--target-url", default="https://corporateactions.in/", help="Target website URL to discover and verify")
     parser.add_argument("--keywords", nargs="+", default=["corporate actions ai", "corporate actions automation india"])
     parser.add_argument("--max-pages", type=int, default=3)
     parser.add_argument("--dwell", type=int, default=10)
@@ -317,6 +320,7 @@ if __name__ == "__main__":
 
         report_path = run_google_keyword_search(
             args.keywords,
+            target_url=args.target_url,
             max_pages_per_kw=args.max_pages,
             dwell_seconds=args.dwell,
             proxy=selected_proxy,
