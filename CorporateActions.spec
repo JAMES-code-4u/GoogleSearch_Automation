@@ -49,7 +49,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='CorporateActions SEO Automation',
+    name='GoogleSearch Automation',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

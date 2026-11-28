@@ -1,5 +1,5 @@
 """
-CorporateActions SEO QA & Automation Entry Point.
+GoogleSearch Automation Entry Point.
 Launches the full interactive UI application.
 """
 from app import main

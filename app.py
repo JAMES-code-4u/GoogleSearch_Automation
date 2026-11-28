@@ -112,13 +112,13 @@ class App(tk.Tk):
     def __init__(self):
         _enable_dpi_awareness()
         super().__init__()
-        self.title("CorporateActions SEO Automation")
+        self.title("GoogleSearch Automation")
 
         # Set Windows AppUserModelID so taskbar groups & displays application icon
         try:
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "corporateactions.seo.automation"
+                "googlesearch.automation"
             )
         except Exception:
             pass
@@ -394,7 +394,7 @@ class App(tk.Tk):
 
         titles = tk.Frame(inner, bg=C["header"])
         titles.pack(side="left", padx=(12, 0))
-        tk.Label(titles, text="CorporateActions SEO Automation", bg=C["header"],
+        tk.Label(titles, text="GoogleSearch Automation", bg=C["header"],
                  fg="white", font=(FONT_SEMI, 14)).pack(anchor="w")
         self.sub_label = tk.Label(titles, text="", bg=C["header"], fg=C["header_sub"], font=(FONT, 9))
         self.sub_label.pack(anchor="w")

@@ -1,6 +1,6 @@
-# CorporateActions.ai — SEO & Website QA
+# GoogleSearch Automation
 
-A Windows-friendly Python desktop application for non-destructive QA of your own website.
+A Windows-friendly desktop automation application for search discovery, ranking inspection, and live multi-window browsing with dedicated proxy IPs.
 
 ## Included
 - `app.py`: Tkinter control panel.
