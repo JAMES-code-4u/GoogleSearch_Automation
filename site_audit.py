@@ -36,6 +36,9 @@ ALLOWED_HOSTS = ["corporateactions.in", "www.corporateactions.in"]
 ALLOWED_HOST = "corporateactions.in"
 MAX_PAGE_SECONDS = 300
 MAX_PROXY_ATTEMPTS = 10
+# How many times a keyword's search restarts from Google page 1 (fresh browser,
+# new IP) when the target is not found. The target is never opened directly.
+MAX_SEARCH_ROUNDS = 3
 
 
 def _clean_host(host: str) -> str:
@@ -86,6 +89,10 @@ class AuditStopped(Exception):
 
 class ProxyBlocked(Exception):
     """Google/proxy returned Forbidden, an error page or an insecure connection - switch proxy."""
+
+
+class TargetNotFound(Exception):
+    """The target was not reached through Google this round - restart the search from scratch."""
 
 
 # HTTP statuses on the Google page that mean "this proxy is burned"
@@ -725,8 +732,9 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
 
     Strict: the element is re-checked right before the click, and it is clicked
     ONLY if its real destination is the exact target host. Any tab that ends up
-    on another website is closed. If the click does not navigate, the target
-    URL itself is opened directly (with the Google results page as referer).
+    on another website is closed. The target is reached only by clicking the
+    Google result: if the click does not navigate, None is returned and the
+    caller searches again. The target URL is never opened directly.
     """
     say = say_fn or (lambda _m: None)
     t_info = target_info or normalize_target(dest or BASE_URL)
@@ -815,14 +823,9 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
             except Exception:
                 pass
 
-    # 3) Compulsory: open the target directly
-    say(f"    click did not navigate — opening {dest} directly")
-    try:
-        page.goto(dest, referer=referer, wait_until="domcontentloaded", timeout=35000)
-    except Exception:
-        pass
-    if is_allowed_site(page.url or "", allowed):
-        return page
+    # No direct opening of the target: report the failed click so the caller
+    # searches again and reaches the site only through a real Google click.
+    say(f"    click did not navigate to {dest} — not opening it directly")
     return None
 
 
@@ -913,7 +916,8 @@ def _execute_worker_task(
     last_error = "No proxy attempts were made."
 
     proxy = None
-    for attempt in range(1, MAX_PROXY_ATTEMPTS + 1):
+    search_round = 0  # full Google searches that ended without reaching the target
+    for attempt in range(1, MAX_PROXY_ATTEMPTS + MAX_SEARCH_ROUNDS + 1):
         if stop_event.is_set():
             completed = True
             break
@@ -1053,27 +1057,12 @@ def _execute_worker_task(
                     say(f"[Win #{worker_id + 1}] Search phase note: {s_err}")
 
             if search_first and target_kw and not found_site:
-                say(f"[Win #{worker_id + 1}] Target site not in top {search_depth} Google pages for '{target_kw}'. Closing window.")
-                add_row(
-                    search_keyword=target_kw,
-                    requested_url=requested_url,
-                    final_url="",
-                    page_title="",
-                    http_status="N/A",
-                    proxy=proxy,
-                    proxy_ip_seen_by_site=proxy_ip,
-                    keywords_matched="",
-                    same_site_links_found=0,
-                    buttons_found=0,
-                    forms_found=0,
-                    found_on="",
-                    elapsed_seconds=round(time.monotonic() - started, 2),
-                    result=f"NOT FOUND in {search_depth} Google pages for '{target_kw}'",
-                )
-                completed = True
-                break
+                # Never fall back to opening the target directly: start the
+                # whole search again (fresh browser, new IP, Google page 1).
+                raise TargetNotFound(f"not reached in top {search_depth} Google pages")
 
             if not found_site:
+                # Only reached when organic discovery is off (direct-visit mode).
                 say(f"[Win #{worker_id + 1}] Opening target site {requested_url} directly via proxy {proxy}...")
                 response = page.goto(requested_url, wait_until="domcontentloaded", timeout=40000)
             else:
@@ -1288,11 +1277,31 @@ def _execute_worker_task(
             )
             completed = True
             break
+        except TargetNotFound as exc:
+            search_round += 1
+            last_error = f"Target {exc} for '{target_kw}'"
+            if search_round >= MAX_SEARCH_ROUNDS:
+                say(f"[Win #{worker_id + 1}] ❌ Target not found via Google for '{target_kw}' after "
+                    f"{search_round} full search round(s). Not opening it directly — closing window.")
+                add_row(
+                    search_keyword=target_kw,
+                    requested_url=requested_url,
+                    http_status="N/A",
+                    proxy=proxy,
+                    proxy_ip_seen_by_site=proxy_ip,
+                    elapsed_seconds=round(time.monotonic() - started, 2),
+                    result=f"NOT FOUND in {search_depth} Google pages for '{target_kw}' "
+                           f"after {search_round} search round(s)",
+                )
+                completed = True
+                break
+            say(f"[Win #{worker_id + 1}] 🔁 Target {exc} for '{target_kw}'. Restarting the search from the "
+                f"start with a new IP (round {search_round + 1}/{MAX_SEARCH_ROUNDS})...")
         except ProxyBlocked as exc:
             last_error = f"Proxy blocked: {exc}"
             say(f"[Win #{worker_id + 1}] ⛔ Google blocked / not secure via {proxy_ip} ({exc}). "
                 f"Closing window and retrying '{target_kw}' with another proxy "
-                f"(attempt {attempt}/{MAX_PROXY_ATTEMPTS})...")
+                f"(attempt {attempt}/{MAX_PROXY_ATTEMPTS + MAX_SEARCH_ROUNDS})...")
         except PlaywrightTimeoutError as exc:
             last_error = f"Browser/navigation timeout: {str(exc)[:160]}"
             say(f"[Win #{worker_id + 1}] Proxy attempt failed: {last_error}")
@@ -1444,6 +1453,13 @@ def run_site_audit(
 
     # Prepare keyword tasks if search discovery is enabled
     valid_kws = [k.strip() for k in keywords if k.strip()] if keywords else []
+    if search_first and not valid_kws:
+        # Without keywords there is nothing to search, and the target must not
+        # be opened directly while organic discovery is on.
+        raise RuntimeError(
+            "Organic discovery is on but no keywords were given. Add at least one keyword, "
+            "or turn organic discovery off to visit the site directly."
+        )
     if search_first and valid_kws:
         tasks = [{"keyword": kw, "url": base_url} for kw in valid_kws]
         while len(tasks) < max(concurrent_workers, max_pages):
