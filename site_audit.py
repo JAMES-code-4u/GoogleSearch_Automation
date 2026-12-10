@@ -39,6 +39,9 @@ MAX_PROXY_ATTEMPTS = 10
 # How many times a keyword's search restarts from Google page 1 (fresh browser,
 # new IP) when the target is not found. The target is never opened directly.
 MAX_SEARCH_ROUNDS = 3
+# A found result is clicked this many times (results re-loaded in between)
+# before the scan looks past it, so one flaky click never skips the target.
+CLICK_TRIES_PER_RESULT = 2
 
 
 def _clean_host(host: str) -> str:
@@ -626,13 +629,53 @@ def _snapshot(page, excluded_list, target_info: dict | None = None):
         "targetToken": t_info.get("token", "corporateactions"),
         "baseUrl": t_info.get("base_url", BASE_URL),
     }
-    for _ in range(3):
+    for _ in range(4):
         try:
-            return page.evaluate(_SNAPSHOT_JS, payload)
+            snap = page.evaluate(_SNAPSHOT_JS, payload)
+            snap["error"] = False
+            return snap
         except Exception:
-            page.wait_for_timeout(700)  # DOM was mid-navigation/re-render; retry
+            page.wait_for_timeout(500)  # DOM was mid-navigation/re-render; retry
+    # Could not read the page: say so, so the scan retries instead of
+    # treating it as "end of results" and skipping the rest of the page.
     return {"found": False, "dest": "", "inView": False, "method": "", "candidates": 0,
-            "visibleLinks": 0, "mentions": [], "scrollY": 0, "atBottom": True}
+            "visibleLinks": 0, "mentions": [], "scrollY": 0, "atBottom": False, "error": True}
+
+
+# Scroll one step and wait until the scroll has really finished and any
+# lazily-loaded results have been added, instead of a fixed sleep.
+_SCROLL_AND_SETTLE_JS = r"""async (frac) => {
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const before = Math.round(window.scrollY);
+    window.scrollBy({top: Math.round(window.innerHeight * frac), behavior: 'smooth'});
+    let last = -1, same = 0;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 1500) {          // scroll finished?
+        await sleep(80);
+        const y = Math.round(window.scrollY);
+        if (y === last) { if (++same >= 2) break; } else { same = 0; last = y; }
+    }
+    let links = -1;
+    for (let i = 0; i < 8; i++) {                     // DOM stopped changing?
+        const n = document.querySelectorAll('a[href]').length;
+        if (n === links) break;
+        links = n;
+        await sleep(150);
+    }
+    return {before, after: Math.round(window.scrollY)};
+}"""
+
+# At the bottom: wait briefly for more results to be appended (continuous scroll).
+_WAIT_FOR_MORE_JS = r"""async (ms) => {
+    const se = document.scrollingElement || document.documentElement;
+    const h = se.scrollHeight;
+    const t0 = performance.now();
+    while (performance.now() - t0 < ms) {
+        await new Promise(r => setTimeout(r, 250));
+        if (se.scrollHeight > h + 10) return true;
+    }
+    return false;
+}"""
 
 
 def scan_results_for_target(
@@ -664,9 +707,18 @@ def scan_results_for_target(
 
     stalled = 0
     snap = None
+    errors = 0
     for snap_no in range(1, max_snapshots + 1):
         snap = _snapshot(page, excluded_list, target_info=t_info)
         when = "after load, before scrolling" if snap_no == 1 else f"after scroll #{snap_no - 1}"
+        if snap.get("error"):
+            errors += 1
+            say_fn(f"{label} 📸 Snapshot #{snap_no} ({when}) could not read the page — retrying")
+            if errors >= 3:
+                break
+            page.wait_for_timeout(800)
+            continue
+        errors = 0
         if snap["found"]:
             where = "on screen" if snap["inView"] else "in the window (off-screen, will scroll to it)"
             say_fn(f"{label} 📸 Snapshot #{snap_no} ({when}, y={snap['scrollY']}px): "
@@ -676,20 +728,25 @@ def scan_results_for_target(
                f"{snap['visibleLinks']} links on screen): target not present")
 
         if snap["atBottom"]:
-            # Allow lazy-loaded results to appear, then check once more
-            page.wait_for_timeout(1500)
+            # Give continuous-scroll results time to be appended, then check again
+            try:
+                grew = page.evaluate(_WAIT_FOR_MORE_JS, 2500)
+            except Exception:
+                grew = False
             snap = _snapshot(page, excluded_list, target_info=t_info)
             if snap["found"]:
                 say_fn(f"{label} 📸 Snapshot #{snap_no + 1} (bottom, after lazy load): TARGET FOUND via "
                        f"{snap['method']} → {snap['dest']}")
                 return snap["dest"], snap_no + 1
-            if snap["atBottom"]:
+            if not grew and snap["atBottom"] and not snap.get("error"):
                 break
 
-        before = snap["scrollY"]
-        page.evaluate("() => window.scrollBy({top: Math.round(window.innerHeight * 0.8), behavior: 'smooth'})")
-        page.wait_for_timeout(900)
-        after = page.evaluate("() => Math.round(window.scrollY)")
+        try:
+            moved = page.evaluate(_SCROLL_AND_SETTLE_JS, 0.75)
+            before, after = moved["before"], moved["after"]
+        except Exception:
+            page.wait_for_timeout(600)
+            continue
         if after <= before:
             stalled += 1
             if stalled >= 2:
@@ -741,6 +798,18 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
     allowed = t_info.get("allowed_hosts", ALLOWED_HOSTS)
     el = page.locator("[data-ca-target='1']").first
     pages_before = list(context.pages)
+
+    # Google may re-render the results between the snapshot and the click, which
+    # drops the marker. Re-scan instead of giving up on a result that is there.
+    try:
+        if el.count() == 0:
+            again = _snapshot(page, [], target_info=t_info)
+            if again.get("found"):
+                say(f"    results re-rendered — target re-located: {again['dest']}")
+                dest = again["dest"]
+                el = page.locator("[data-ca-target='1']").first
+    except Exception:
+        pass
 
     if not dest or not is_allowed_site(dest, allowed):
         say(f"    🚫 Not clicking: {dest or 'link'} is not {t_info.get('root')}")
@@ -1022,7 +1091,8 @@ def _execute_worker_task(
                             continue
 
                         excluded: set[str] = set()
-                        for _click_try in range(3):
+                        click_fails: dict[str, int] = {}
+                        for _click_try in range(4):
                             check_stop()
                             hit = scan_results_for_target(page, say, label, excluded, target_info=t_info)
                             if not hit:
@@ -1041,8 +1111,14 @@ def _execute_worker_task(
                                 found_on = f"Google p{search_page_num} · snapshot #{snap_no}"
                                 say(f"[Win #{worker_id + 1}] ✅ Target opened: {page.url}")
                                 break
-                            say(f"{label} ⚠️ Click on {dest} did not reach the target. Re-loading results...")
-                            excluded.add(dest)
+                            click_fails[dest] = click_fails.get(dest, 0) + 1
+                            if click_fails[dest] >= CLICK_TRIES_PER_RESULT:
+                                excluded.add(dest)
+                                say(f"{label} ⚠️ {dest} failed {click_fails[dest]} clicks — trying other links "
+                                    f"to the target. Re-loading results...")
+                            else:
+                                say(f"{label} ⚠️ Click on {dest} did not reach the target. Re-loading results "
+                                    f"and clicking it again...")
                             google_goto(search_url)
                             wait_for_results_loaded(page)
 
@@ -1386,6 +1462,7 @@ def run_site_audit(
     concurrent_workers: int = 5,
     stop_event: threading.Event | None = None,
     headless: bool = False,
+    computer_label: str = "",
 ) -> Path:
     """
     Run the audit in concurrent Chromium instances, optionally without visible windows.
@@ -1416,7 +1493,9 @@ def run_site_audit(
     out.mkdir(parents=True, exist_ok=True)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = out / f"website_audit_{stamp}.csv"
+    # When several computers run at once, tag each report with its computer
+    pc_tag = re.sub(r"[^A-Za-z0-9]+", "", computer_label.replace("Computer ", "PC").replace(" of ", "of"))
+    report_path = out / (f"website_audit_{pc_tag}_{stamp}.csv" if pc_tag else f"website_audit_{stamp}.csv")
 
     rows: list[dict] = []
     rows_lock = threading.Lock()
@@ -1427,6 +1506,7 @@ def run_site_audit(
 
     def add_row(**kwargs):
         row_data = {
+            "computer": computer_label,
             "search_keyword": "",
             "requested_url": "",
             "final_url": "",
@@ -1556,7 +1636,7 @@ def run_site_audit(
         writer = csv.DictWriter(
             file,
             fieldnames=[
-                "search_keyword", "requested_url", "final_url", "page_title",
+                "computer", "search_keyword", "requested_url", "final_url", "page_title",
                 "http_status", "proxy", "proxy_ip_seen_by_site",
                 "keywords_matched", "same_site_links_found",
                 "buttons_found", "forms_found", "found_on",

@@ -22,6 +22,7 @@ from playwright.sync_api import sync_playwright
 
 from proxy_manager import MODE_LOCAL, MODE_INTERNATIONAL, build_search_url, context_geo_kwargs, search_profile
 from site_audit import (
+    CLICK_TRIES_PER_RESULT,
     install_navigation_guard,
     is_allowed_site,
     normalize_target,
@@ -189,7 +190,8 @@ def run_google_keyword_search(
                     label = f"  [p{page_num}]"
                     wait_for_results_loaded(page)
                     excluded: set[str] = set()
-                    for _attempt in range(3):
+                    click_fails: dict[str, int] = {}
+                    for _attempt in range(4):
                         hit = scan_results_for_target(page, print, label, excluded, target_info=t_info)
                         if not hit:
                             break
@@ -202,8 +204,10 @@ def run_google_keyword_search(
                         print(f"{label} Clicking {dest} (snapshot #{snap_no})...")
                         landing = open_marked_target(page, context, dest=dest, referer=current_search_page_url, say_fn=print, target_info=t_info)
                         if landing is None:
-                            print(f"{label} Click did not reach the target. Re-loading results...")
-                            excluded.add(dest)
+                            click_fails[dest] = click_fails.get(dest, 0) + 1
+                            if click_fails[dest] >= CLICK_TRIES_PER_RESULT:
+                                excluded.add(dest)
+                            print(f"{label} Click did not reach the target (try {click_fails[dest]}). Re-loading results...")
                             page.goto(current_search_page_url, wait_until="domcontentloaded", timeout=25000)
                             wait_for_results_loaded(page)
                             continue

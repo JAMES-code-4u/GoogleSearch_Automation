@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import random
 import sys
 import threading
 import time
@@ -11,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from typing import Optional
 
-from proxy_manager import FreeProxyManager, MODE_LOCAL, MODE_INTERNATIONAL, MODE_LABELS
+from proxy_manager import FreeProxyManager, MODE_LOCAL, MODE_INTERNATIONAL, MODE_LABELS, MAX_COMPUTERS
 from site_audit import run_site_audit, normalize_target, is_allowed_site
 
 if getattr(sys, "frozen", False):
@@ -23,6 +25,24 @@ else:
     USER_DIR = APP_DIR
 
 REPORTS = USER_DIR / "reports"
+# Per-computer settings, kept next to the EXE (e.g. which computer number this is)
+SETTINGS_FILE = USER_DIR / "automation_settings.json"
+
+
+def load_settings() -> dict:
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_settings(updates: dict):
+    data = load_settings()
+    data.update(updates)
+    try:
+        SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 # Ensure Playwright browser path is persistent and does NOT point to temporary _MEIPASS
 if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
@@ -144,6 +164,17 @@ class App(tk.Tk):
         self.ip_mode_var = tk.StringVar(value=MODE_LOCAL)
         self.proxy_manager = FreeProxyManager(mode=MODE_LOCAL)
         self._proxy_refreshing = False
+
+        # Multi-computer: which share of the proxy IPs this computer uses
+        saved = load_settings()
+        try:
+            total = max(1, min(int(saved.get("total_computers", 1)), MAX_COMPUTERS))
+            number = max(1, min(int(saved.get("computer_number", 1)), total))
+        except Exception:
+            number, total = 1, 1
+        self.proxy_manager.set_slot(number, total)
+        self.computer_number_var = tk.StringVar(value=str(number))
+        self.total_computers_var = tk.StringVar(value=str(total))
         self.target_url_var = tk.StringVar(value="https://corporateactions.in/")
         self.keywords_var = tk.StringVar(value="corporate actions, ai, financial data")
         self.search_mode_var = tk.BooleanVar(value=True)
@@ -429,6 +460,27 @@ class App(tk.Tk):
                                   justify="left", anchor="w", wraplength=int(310 * self._ui_scale))
         self.mode_help.pack(fill="x", pady=(8, 12))
 
+        # Multi-computer split
+        pcs = tk.Frame(body, bg=C["card"])
+        pcs.pack(fill="x", pady=(0, 4))
+        pcs.columnconfigure((0, 1), weight=1, uniform="pc")
+        self.computer_spins = []
+        for col, (label, var) in enumerate((("This computer #", self.computer_number_var),
+                                             ("Total computers", self.total_computers_var))):
+            cell = tk.Frame(pcs, bg=C["card"])
+            cell.grid(row=0, column=col, sticky="ew", padx=(0, 6) if col == 0 else (6, 0))
+            self._field_label(cell, label).pack(anchor="w")
+            sp = ttk.Spinbox(cell, from_=1, to=MAX_COMPUTERS, textvariable=var, width=6,
+                             command=self.on_computer_slot_change)
+            sp.pack(fill="x", pady=(4, 0))
+            sp.bind("<Return>", lambda _e: self.on_computer_slot_change())
+            sp.bind("<FocusOut>", lambda _e: self.on_computer_slot_change())
+            self.computer_spins.append(sp)
+        self.computer_help = tk.Label(body, text="", bg=C["card"], fg=C["muted"], font=(FONT, 9),
+                                      justify="left", anchor="w", wraplength=int(310 * self._ui_scale))
+        self.computer_help.pack(fill="x", pady=(4, 12))
+        self._update_computer_help()
+
         # Pool stat
         stat = tk.Frame(body, bg=C["card"])
         stat.pack(fill="x")
@@ -699,8 +751,10 @@ class App(tk.Tk):
         self.proxy_button.config(text=f"Fetch & validate {adj} proxies")
         target_raw = (self.target_url_var.get() or "").strip() if hasattr(self, "target_url_var") else "corporateactions.in"
         target_h = urlparse(target_raw if "://" in target_raw else "https://" + target_raw).hostname or "corporateactions.in"
+        slot = self.proxy_manager.slot_label
         self.sub_label.config(
             text=f"{target_h}  ·  Multi-window Pixel emulation  ·  Unique {adj} ({tag}) IPs"
+                 + (f"  ·  {slot}" if slot else "")
         )
         self.auto_refresh_chk.config(text=f"Auto-refresh {adj} proxies")
         self.card_ip.title_lbl.config(text=f"LATEST {adj.upper()} IP")
@@ -754,11 +808,52 @@ class App(tk.Tk):
             f"fetch & validate {self._mode_words()[0]} proxies before searching."
         )
 
+    def _update_computer_help(self):
+        slot = self.proxy_manager.slot_label
+        if slot:
+            self.computer_help.config(
+                text=f"{slot}: this PC only uses its own share of the proxy IPs, so it never "
+                     f"shares an IP with the other {self.proxy_manager.slot_count - 1} computer(s). "
+                     f"Give every computer a different number.")
+        else:
+            self.computer_help.config(
+                text="Running on several computers at once? Set the total, and give each computer "
+                     "its own number so they never use the same IP.")
+
+    def on_computer_slot_change(self):
+        try:
+            total = max(1, min(int(self.total_computers_var.get()), MAX_COMPUTERS))
+            number = max(1, min(int(self.computer_number_var.get()), total))
+        except (ValueError, tk.TclError):
+            total, number = self.proxy_manager.slot_count, self.proxy_manager.slot_index + 1
+        current = (self.proxy_manager.slot_index + 1, self.proxy_manager.slot_count)
+        if (number, total) != current and self._busy():
+            number, total = current
+            messagebox.showwarning(
+                "Busy",
+                "Wait for the current proxy refresh / audit / schedule to finish (or stop it) "
+                "before changing the computer number.",
+            )
+        self.computer_number_var.set(str(number))
+        self.total_computers_var.set(str(total))
+        if not self.proxy_manager.set_slot(number, total):
+            return
+        save_settings({"computer_number": number, "total_computers": total})
+        self._update_computer_help()
+        self._apply_mode_labels()
+        self.proxy_status.config(text="No proxies loaded")
+        self._update_pool_display()
+        slot = self.proxy_manager.slot_label or "Single computer"
+        self.write_log(f"{slot} selected. Proxy pool cleared — fetch & validate proxies again "
+                       f"to get this computer's share of IPs.")
+
     def _refresh_mode_radios(self):
         """Lock the mode switch while busy and update the activity chip."""
         state = "disabled" if self._busy() else "!disabled"
         for rb in self.mode_radios:
             rb.state([state])
+        for sp in getattr(self, "computer_spins", []):
+            sp.state([state])
 
         if self._proxy_refreshing:
             text, bg, fg = "● Fetching proxies", "#422006", "#fde68a"
@@ -1009,6 +1104,7 @@ class App(tk.Tk):
             search_depth=search_depth,
             on_record=on_rec,
             concurrent_workers=concurrent_workers,
+            computer_label=self.proxy_manager.slot_label,
             stop_event=self._audit_stop_event,
             headless=headless,
         )
@@ -1153,7 +1249,70 @@ class App(tk.Tk):
         self._refresh_mode_radios()
         self.write_log("Scheduler has stopped.")
 
+    # Multi-computer scheduling: stagger each PC's runs so they don't all hit the
+    # proxy-list websites at the same second, and never let an empty refresh fail a run.
+    STAGGER_STEP_SECONDS = 40       # computer N starts (N-1) x this later (capped by interval)
+    RUN_JITTER_SECONDS = 15         # random extra wait per run so PCs never drift into lockstep
+    REFRESH_RETRY_WAITS = (20, 45, 90)
+
+    def _sched_wait(self, seconds: float, status_prefix: str) -> bool:
+        """Interruptible wait with a countdown. Returns False if the scheduler was stopped."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._stop_scheduler_event.wait(timeout=1.0):
+                return False
+            rem = max(0, int(end - time.time()))
+            txt = f"{status_prefix} {rem // 60:02d}m {rem % 60:02d}s"
+            self.after(0, lambda st=txt: self.sched_status_lbl.config(text=st, foreground="#0b8043"))
+        return not self._stop_scheduler_event.is_set()
+
+    def _stagger_offset(self, interval_seconds: float) -> float:
+        pm = self.proxy_manager
+        if pm.slot_count <= 1:
+            return 0.0
+        step = min(self.STAGGER_STEP_SECONDS, interval_seconds / pm.slot_count)
+        return pm.slot_index * step
+
+    def _scheduled_proxy_refresh(self, pages: int) -> bool:
+        """Refresh this PC's proxies for a scheduled run. Retries with back-off
+        and keeps the previous pool if the lists are busy. True if proxies are ready."""
+        adj, _ = self._mode_words()
+        try:
+            windows = max(1, int(self.concurrent_workers_var.get()))
+        except Exception:
+            windows = 1
+        target = min(30, max(10, pages, windows * 2))
+        for attempt, retry_wait in enumerate((0,) + self.REFRESH_RETRY_WAITS):
+            if retry_wait and not self._sched_wait(
+                    retry_wait, f"● Proxy lists busy — retrying refresh (attempt {attempt + 1}) in"):
+                return False
+            self.write_log(f"⏰ [Scheduler] Refreshing {adj} proxies for this run"
+                           f"{f' (attempt {attempt + 1})' if attempt else ''}...")
+            try:
+                res = self.proxy_manager.refresh(target_valid=target, keep_on_empty=True)
+                if res.get("kept_previous"):
+                    self.write_log(f"⏰ [Scheduler] No new {adj} proxies right now — reusing the previous "
+                                   f"pool of {res['valid']}.")
+                else:
+                    self.write_log(f"⏰ [Scheduler] {adj} proxy pool ready: {res['valid']} verified proxies available.")
+                self.after(0, lambda c=res["valid"], a=adj: self.proxy_status.config(text=f"{c} working {a} proxies"))
+                self.after(0, self._update_pool_display)
+            except Exception as p_err:
+                self.write_log(f"⏰ [Scheduler] Proxy refresh warning: {p_err}")
+            if self.proxy_manager.status()["pool_size"] > 0:
+                return True
+        return False
+
     def _scheduler_loop(self, interval_seconds: float, pages: int, seconds: int):
+        offset = self._stagger_offset(interval_seconds)
+        if offset > 0:
+            self.write_log(f"⏰ [Scheduler] {self.proxy_manager.slot_label}: starting {offset:.0f}s after "
+                           f"computer 1 so the PCs don't fetch proxies at the same moment.")
+            if not self._sched_wait(offset, "● Staggered start in"):
+                self._scheduler_running = False
+                self.after(0, self._on_scheduler_stopped)
+                return
+
         while not self._stop_scheduler_event.is_set():
             self._runs_count += 1
             current_run = self._runs_count
@@ -1170,32 +1329,28 @@ class App(tk.Tk):
             )
             self.write_log(f"⏰ [Scheduler] Starting automated run #{current_run} at {start_time_str}...")
 
+            ready = True
             if self.auto_refresh_proxy_var.get() or self.proxy_manager.status()["pool_size"] < 1:
-                adj, _ = self._mode_words()
-                self.write_log(f"⏰ [Scheduler] Refreshing {adj} proxies for this run...")
-                try:
-                    res = self.proxy_manager.refresh(target_valid=5)
-                    self.write_log(
-                        f"⏰ [Scheduler] {adj} proxy pool ready: {res['valid']} verified proxies available."
-                    )
-                    self.after(
-                        0, lambda c=res["valid"], a=adj: self.proxy_status.config(text=f"{c} working {a} proxies")
-                    )
-                    self.after(0, self._update_pool_display)
-                except Exception as p_err:
-                    self.write_log(f"⏰ [Scheduler] Proxy refresh warning: {p_err}")
+                ready = self._scheduled_proxy_refresh(pages)
+                if self._stop_scheduler_event.is_set():
+                    break
 
-            self._audit_stop_event = threading.Event()
-            self._audit_running = True
-            self.after(0, self._refresh_mode_radios)
-            try:
-                report_path = self._execute_audit(pages, seconds, is_scheduled=True)
-                self.write_log(f"✅ [Scheduler] Run #{current_run} complete. Saved: {report_path}")
-            except Exception as e:
-                self.write_log(f"⚠️ [Scheduler] Run #{current_run} encountered an issue: {e}")
-            finally:
-                self._audit_running = False
+            if not ready:
+                # Don't start an audit that would fail; try again next interval.
+                self.write_log(f"⚠️ [Scheduler] Run #{current_run} skipped: no working proxies for "
+                               f"{self.proxy_manager.slot_label or 'this computer'} yet. Will try again next interval.")
+            else:
+                self._audit_stop_event = threading.Event()
+                self._audit_running = True
                 self.after(0, self._refresh_mode_radios)
+                try:
+                    report_path = self._execute_audit(pages, seconds, is_scheduled=True)
+                    self.write_log(f"✅ [Scheduler] Run #{current_run} complete. Saved: {report_path}")
+                except Exception as e:
+                    self.write_log(f"⚠️ [Scheduler] Run #{current_run} encountered an issue: {e}")
+                finally:
+                    self._audit_running = False
+                    self.after(0, self._refresh_mode_radios)
 
             self.after(
                 0, lambda: self.sched_count_lbl.config(text=f"Runs completed today: {current_run}")
@@ -1204,7 +1359,8 @@ class App(tk.Tk):
             if self._stop_scheduler_event.is_set():
                 break
 
-            next_run_ts = time.time() + interval_seconds
+            next_run_ts = time.time() + interval_seconds + random.uniform(
+                0, min(self.RUN_JITTER_SECONDS, interval_seconds * 0.1))
             next_clock_str = datetime.fromtimestamp(next_run_ts).strftime("%H:%M:%S")
             val = self.interval_val_var.get()
             unit = self.interval_unit_var.get()
