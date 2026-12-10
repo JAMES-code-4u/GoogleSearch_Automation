@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from typing import Optional
 
 from proxy_manager import FreeProxyManager, MODE_LOCAL, MODE_INTERNATIONAL, MODE_LABELS
-from site_audit import run_site_audit
+from site_audit import run_site_audit, normalize_target, is_allowed_site
 
 if getattr(sys, "frozen", False):
     EXE_DIR = Path(sys.executable).resolve().parent
@@ -819,11 +819,11 @@ class App(tk.Tk):
         # Update counters
         self.metric_searches += 1
         target_raw = (self.target_url_var.get() or "").strip()
-        target_h = urlparse(target_raw if "://" in target_raw else "https://" + target_raw).hostname or "corporateactions"
-        target_root = target_h[4:] if target_h.startswith("www.") else target_h
-        target_token = target_root.split(".")[0] if "." in target_root else target_root
-        is_target = target_root.lower() in url.lower() or target_token.lower() in url.lower()
-        ok = is_target or "loaded" in res.lower() or "confirmed" in res.lower()
+        try:
+            is_target = is_allowed_site(url, normalize_target(target_raw)["allowed_hosts"])
+        except ValueError:
+            is_target = False
+        ok = is_target and ("loaded" in res.lower() or "confirmed" in res.lower())
         if ok:
             self.metric_clicks += 1
             status_text = "✓ Visited & wandered"
@@ -1023,6 +1023,22 @@ class App(tk.Tk):
         self.audit_button.config(text="⏹  Stopping…")
         self.write_log("🛑 Stop requested — closing all audit windows and saving a partial report...")
 
+    def _target_is_valid(self) -> bool:
+        raw = (self.target_url_var.get() or "").strip()
+        try:
+            info = normalize_target(raw)
+        except ValueError:
+            messagebox.showerror(
+                "Invalid target website",
+                "Enter a valid website URL or domain, e.g. https://corporateactions.in/ or corporateactions.in",
+            )
+            return False
+        self.write_log(
+            f"🔒 Strict target: only {' / '.join(info['allowed_hosts'])} will be clicked or opened. "
+            "Results from any other website are ignored, even if they match the keyword."
+        )
+        return True
+
     def start_single_audit(self):
         if self._audit_running:
             return
@@ -1035,6 +1051,9 @@ class App(tk.Tk):
             messagebox.showerror(
                 "Invalid settings", "Pages must be 1–100 and visible wandering time must be 5–300 seconds."
             )
+            return
+
+        if not self._target_is_valid():
             return
 
         if self._proxy_refreshing:
@@ -1094,6 +1113,9 @@ class App(tk.Tk):
             seconds = int(self.seconds_var.get())
         except ValueError:
             messagebox.showerror("Invalid settings", "Please check Pages and Wandering Time values.")
+            return
+
+        if not self._target_is_valid():
             return
 
         if self._proxy_refreshing:

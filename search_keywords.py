@@ -3,8 +3,9 @@ Automated Keyword Search & Rank Inspector for CorporateActions.ai
 
 Features:
 1. Searches keywords on Google sequentially using visible Playwright Chromium.
-2. Tracks position/rank of corporateactions.ai on each search page.
-3. Clicks the search result to visit the website when found.
+2. Tracks the position/rank of the target website (exact domain only) on each search page.
+3. Clicks the search result ONLY if it links to the exact target domain; any other
+   website is never clicked or opened, even if it matches the keyword.
 4. Generates an automated search audit report.
 """
 from __future__ import annotations
@@ -20,26 +21,16 @@ from urllib.parse import quote_plus, urlparse, parse_qs, unquote
 from playwright.sync_api import sync_playwright
 
 from proxy_manager import MODE_LOCAL, MODE_INTERNATIONAL, build_search_url, context_geo_kwargs, search_profile
-from site_audit import open_marked_target, scan_results_for_target, wait_for_results_loaded, normalize_target
+from site_audit import (
+    install_navigation_guard,
+    is_allowed_site,
+    normalize_target,
+    open_marked_target,
+    scan_results_for_target,
+    wait_for_results_loaded,
+)
 
-TARGET_DOMAINS = ["corporateactions.ai", "corporateactions.in"]
-TARGET_DOMAIN = "corporateactions.ai"
 REPORTS_DIR = Path("reports")
-
-
-def is_google_internal_host(host: str) -> bool:
-    host = (host or "").lower()
-    return (
-        host == "google.com"
-        or host.endswith(".google.com")
-        or host == "google.co.in"
-        or host.endswith(".google.co.in")
-    )
-
-
-def is_target_host(host: str) -> bool:
-    host = (host or "").lower()
-    return host in TARGET_DOMAINS or any(host.endswith("." + d) for d in TARGET_DOMAINS)
 
 
 def handle_captcha_if_present(page, max_wait: int = 120) -> bool:
@@ -152,6 +143,7 @@ def run_google_keyword_search(
                 **mobile_device,
                 **context_geo_kwargs(geo),
                 "ignore_https_errors": True,
+                "service_workers": "block",  # SW requests would bypass the site guard
             }
             if kw_proxy:
                 context_kwargs["proxy"] = {"server": kw_proxy}
@@ -160,6 +152,7 @@ def run_google_keyword_search(
             context.add_init_script("""
                 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             """)
+            guard = install_navigation_guard(context, t_info["allowed_hosts"], print)
             page = context.new_page()
             page.set_default_navigation_timeout(35000)
 
@@ -219,11 +212,19 @@ def run_google_keyword_search(
                             landing.wait_for_load_state("load", timeout=30000)
                         except Exception:
                             pass
+                        if not is_allowed_site(landing.url or "", t_info["allowed_hosts"]):
+                            print(f"{label} 🚫 Landed on {landing.url}, not the target. Ignoring this result.")
+                            excluded.add(dest)
+                            page.goto(current_search_page_url, wait_until="domcontentloaded", timeout=25000)
+                            wait_for_results_loaded(page)
+                            continue
                         print(f"  --> Verified target reached: {landing.url}. Wandering for {dwell_seconds}s...")
                         deadline = time.monotonic() + dwell_seconds
+                        good_url = landing.url
                         while time.monotonic() < deadline:
                             landing.evaluate("window.scrollBy({top: 300, behavior: 'smooth'})")
                             landing.wait_for_timeout(int(random.uniform(1.2, 2.5) * 1000))
+                            guard.ensure_on_target(landing, good_url)
                         print("  --> Wander complete. Closing window.")
                         break
 

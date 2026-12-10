@@ -12,7 +12,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse, quote_plus, parse_qs, unquote
+from urllib.parse import urlparse, urljoin, quote_plus, parse_qs, unquote
 
 # Ensure Playwright browser path is persistent and does NOT point to temporary _MEIPASS
 if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
@@ -32,42 +32,43 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 from proxy_manager import MODE_LOCAL, build_search_url, context_geo_kwargs, search_profile
 
 BASE_URL = "https://corporateactions.in/"
-ALLOWED_HOSTS = ["corporateactions.ai", "corporateactions.in"]
+ALLOWED_HOSTS = ["corporateactions.in", "www.corporateactions.in"]
 ALLOWED_HOST = "corporateactions.in"
 MAX_PAGE_SECONDS = 300
 MAX_PROXY_ATTEMPTS = 10
 
 
+def _clean_host(host: str) -> str:
+    return (host or "").strip().lower().rstrip(".")
+
+
 def normalize_target(raw_url: str | None = None) -> dict:
-    """Normalize any user-supplied target URL into root, hosts, token, and base URL."""
+    """
+    Normalize the user-supplied target URL/domain.
+
+    STRICT: only the exact domain the user typed is a valid target, plus its
+    "www." twin (example.com <-> www.example.com). Other TLDs, look-alike
+    domains and other subdomains are never treated as the target.
+    """
     raw = (raw_url or "").strip()
     if not raw:
         raw = BASE_URL
-    if not raw.startswith("http://") and not raw.startswith("https://"):
-        raw = "https://" + raw
+    if "://" not in raw:
+        raw = "https://" + raw.lstrip("/")
     try:
         parsed = urlparse(raw)
-        host = (parsed.hostname or "").lower()
-        if not host:
-            host = "corporateactions.in"
-            raw = "https://corporateactions.in/"
-            parsed = urlparse(raw)
+        host = _clean_host(parsed.hostname or "")
     except Exception:
-        host = "corporateactions.in"
-        raw = "https://corporateactions.in/"
-        parsed = urlparse(raw)
+        host = ""
+    if not host or "." not in host:
+        raise ValueError(f"Invalid target website URL/domain: {raw_url!r}")
 
-    scheme = parsed.scheme or "https"
+    scheme = parsed.scheme if parsed.scheme in ("http", "https") else "https"
     root = host[4:] if host.startswith("www.") else host
-    token = root.split(".")[0] if "." in root else root
-
-    allowed = [host, root]
-    if not host.startswith("www."):
-        allowed.append("www." + host)
-    if "corporateactions" in root:
-        allowed.extend(["corporateactions.ai", "corporateactions.in"])
-
-    base_url = f"{scheme}://{parsed.netloc or host}/"
+    token = root.split(".")[0]
+    allowed = [root, "www." + root]
+    port = f":{parsed.port}" if parsed.port else ""
+    base_url = f"{scheme}://{host}{port}/"
 
     return {
         "url": raw,
@@ -75,7 +76,7 @@ def normalize_target(raw_url: str | None = None) -> dict:
         "host": host,
         "root": root,
         "token": token,
-        "allowed_hosts": list(set(allowed)),
+        "allowed_hosts": allowed,
     }
 
 
@@ -173,14 +174,14 @@ def get_window_layout(worker_idx: int, total_workers: int = 5) -> tuple[int, int
 
 
 def is_allowed_site(url: str, allowed_hosts: list[str] | None = None) -> bool:
-    """Accept the target website, its root domain, and any of its subdomains."""
+    """True only when the URL's host is EXACTLY one of the target hosts (no other subdomains/domains)."""
     try:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
             return False
-        host = (parsed.hostname or "").lower()
-        targets = allowed_hosts if allowed_hosts else ALLOWED_HOSTS
-        return host in targets or any(host.endswith("." + h) for h in targets)
+        host = _clean_host(parsed.hostname or "")
+        targets = [_clean_host(h) for h in (allowed_hosts or ALLOWED_HOSTS)]
+        return bool(host) and host in targets
     except Exception:
         return False
 
@@ -243,24 +244,212 @@ def handle_captcha_if_present(
     return True
 
 
+_GOOGLE_HOST_RE = re.compile(r"(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$")
+
+
 def is_google_internal_host(host: str) -> bool:
-    host = (host or "").lower()
-    return (
-        host == "google.com"
-        or host.endswith(".google.com")
-        or host == "google.co.in"
-        or host.endswith(".google.co.in")
-    )
+    """google.com, google.co.in, google.de, consent.google.com, ..."""
+    return bool(_GOOGLE_HOST_RE.search(_clean_host(host)))
+
+
+# Google endpoints that bounce the browser to another website
+_GOOGLE_REDIRECT_PATHS = ("/url", "/interstitial", "/imgres", "/local_url", "/link")
+# Google ad-click endpoints: never followed (an ad click is never an organic visit)
+_GOOGLE_AD_PATHS = ("/aclk", "/pagead/", "/adservice", "/sorry/aclk")
+MAX_REDIRECT_HOPS = 10
+
+
+class SiteGuard:
+    """
+    Keeps a browser context on Google + the exact target website, nothing else.
+
+    Layer 1 - every top-level navigation (same tab, new tab, popup, window.open,
+              JS/meta redirect) is checked BEFORE it loads; other websites are aborted.
+    Layer 2 - Google redirect links (/url?q=...) are decoded and Google ad clicks
+              (/aclk, /pagead) are refused.
+    Layer 3 - before any page on the target site loads, its redirect chain is
+              probed (through the same proxy, redirects not followed); if any hop
+              leaves the target the navigation is aborted, so a server-side
+              301/302 to another website never loads.
+    Layer 4 - watchdog: any tab that still ends up on another website is flagged
+              (ensure_on_target() brings it back) and stray tabs are closed.
+    Service workers must be blocked on the context (service_workers="block"),
+    otherwise their requests would bypass these checks.
+    """
+
+    def __init__(self, context, allowed_hosts: list[str], say_fn=None):
+        self.context = context
+        self.allowed = [_clean_host(h) for h in allowed_hosts]
+        self.say = say_fn or (lambda _m: None)
+        self.blocked: list[str] = []
+        self.offsite_seen: list[str] = []
+        context.route("**/*", self._handle)
+        context.on("page", self._watch_page)
+        for existing in list(context.pages):
+            self._watch_page(existing)
+
+    # ---------------------------------------------------------------- helpers
+    def url_ok(self, url: str) -> bool:
+        """Allowed top-level URL: exact target host or Google. Non-web URLs (about:, data:, chrome-error:) are inert."""
+        parsed = urlparse(url or "")
+        if parsed.scheme not in ("http", "https"):
+            return True
+        host = _clean_host(parsed.hostname or "")
+        return host in self.allowed or is_google_internal_host(host)
+
+    def is_target(self, url: str) -> bool:
+        return is_allowed_site(url, self.allowed)
+
+    def _block(self, route, url: str, why: str):
+        """
+        Cancel the navigation. A "204 No Content" answer makes the browser stay on the
+        page it is already showing (no error page, no load of the other website).
+        A popup/new tab that was only opened for the blocked site is closed.
+        """
+        host = _clean_host(urlparse(url).hostname or "") or url[:80]
+        self.blocked.append(url)
+        self.say(f"    🚫 Blocked {why}: {host}")
+        try:
+            route.fulfill(status=204, body="")
+        except Exception:
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                pass
+        self.close_blank_popups()
+
+    def close_blank_popups(self) -> None:
+        """Close popups/new tabs that never got a page (their navigation was blocked)."""
+        for pg in list(self.context.pages):
+            try:
+                if pg.opener() is not None and (pg.url or "about:blank") in ("about:blank", ""):
+                    pg.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ route layer
+    def _handle(self, route, request):
+        try:
+            is_nav = request.is_navigation_request()
+        except Exception:
+            is_nav = False
+        try:
+            main_nav = is_nav and request.frame.parent_frame is None
+        except Exception:
+            # A popup's first navigation is issued before its frame exists, so
+            # request.frame raises: treat it as a top-level navigation.
+            main_nav = is_nav
+        if not main_nav:
+            route.fallback()
+            return
+
+        url = request.url
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            route.fallback()
+            return
+        host = _clean_host(parsed.hostname or "")
+
+        if is_google_internal_host(host):
+            path = parsed.path or "/"
+            if path.startswith(_GOOGLE_AD_PATHS):
+                self._block(route, url, "Google ad click")
+                return
+            if path in _GOOGLE_REDIRECT_PATHS:
+                dest = resolve_click_destination(url)
+                if not dest or dest == url or not self.is_target(dest):
+                    self._block(route, dest or url, "Google redirect to non-target website")
+                    return
+            route.fallback()
+            return
+
+        if host not in self.allowed:
+            self._block(route, url, "navigation to non-target website")
+            return
+
+        # Target-site navigation: probe the redirect chain first (same proxy, same
+        # cookies/headers, redirects NOT followed). If any hop leaves the target the
+        # navigation is aborted. The page itself is still loaded by the real browser.
+        if request.method == "GET":
+            off = self._redirect_leaves_target(route, url)
+            if off:
+                self._block(route, off, f"redirect from {host} to non-target website")
+                return
+        route.fallback()
+
+    def _redirect_leaves_target(self, route, url: str) -> str | None:
+        """Walk the redirect chain without following it. Returns the off-site URL, or None."""
+        hop_url = url
+        for hop in range(MAX_REDIRECT_HOPS):
+            try:
+                if hop == 0:
+                    resp = route.fetch(max_redirects=0, timeout=20000)
+                else:
+                    resp = route.fetch(url=hop_url, max_redirects=0, timeout=20000)
+            except Exception:
+                return None  # probe failed (proxy hiccup): browser loads it; watchdog still applies
+            loc = resp.headers.get("location")
+            try:
+                resp.dispose()
+            except Exception:
+                pass
+            if not (300 <= resp.status < 400 and loc):
+                return None
+            hop_url = urljoin(hop_url, loc)
+            if not self.is_target(hop_url):
+                return hop_url
+        return None
+
+    # --------------------------------------------------------- watchdog layer
+    def _watch_page(self, pg):
+        def on_nav(frame):
+            try:
+                if frame is not pg.main_frame:
+                    return
+                if not self.url_ok(frame.url):
+                    self.offsite_seen.append(frame.url)
+                    self.say(f"    🚫 Tab reached non-target website {frame.url} — it will be closed/returned")
+            except Exception:
+                pass
+        pg.on("framenavigated", on_nav)
+
+    def close_offsite_tabs(self, keep=None) -> None:
+        self.close_blank_popups()
+        for pg in list(self.context.pages):
+            if pg is keep:
+                continue
+            if not self.url_ok(pg.url or ""):
+                try:
+                    pg.close()
+                except Exception:
+                    pass
+
+    def ensure_on_target(self, page, fallback_url: str) -> bool:
+        """Close stray tabs; if `page` is not on the target, send it back. Returns True if it had to correct."""
+        self.close_offsite_tabs(keep=page)
+        if self.is_target(page.url or ""):
+            return False
+        self.say(f"    ↩️ Not on the target ({page.url}) — returning to {fallback_url}")
+        try:
+            page.goto(fallback_url, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            pass
+        return True
+
+
+def install_navigation_guard(context, allowed_hosts: list[str], say_fn=None) -> SiteGuard:
+    """Attach a SiteGuard to a browser context (see SiteGuard)."""
+    return SiteGuard(context, allowed_hosts, say_fn)
 
 
 # In-memory snapshot of the WHOLE window (nothing is written to disk).
 # Finds the targeted website anywhere in the results using every signal Google uses:
-#   1. link destinations (href / data-href / data-url / ping, Google /url?q= / url= / adurl= decoded)
-#   2. green breadcrumb / cite text such as "example.com › pricing"
+#   only links whose real destination (href, Google /url?q= / url= / adurl= decoded)
+#   is EXACTLY the target host. Keyword / brand-name text matches are never clicked.
 # The chosen element is tagged data-ca-target="1" so Playwright can scroll to and click it.
 _SNAPSHOT_JS = r"""(arg) => {
     let excluded = [];
-    let targets = ['corporateactions.ai', 'corporateactions.in'];
+    let targets = ['corporateactions.in', 'www.corporateactions.in'];
     let targetRoot = 'corporateactions.in';
     let targetToken = 'corporateactions';
     let baseUrl = 'https://corporateactions.in/';
@@ -281,33 +470,38 @@ _SNAPSHOT_JS = r"""(arg) => {
     const ESC_ROOT = ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const ESC_TOKEN = TOKEN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-    const BREADCRUMB = new RegExp('(?:https?:\\/\\/)?(?:www\\.)?' + ESC_ROOT + '\\b', 'i');
-    const TOKEN_RE = new RegExp('\\b' + ESC_TOKEN + '\\b', 'i');
     const vh = window.innerHeight, vw = window.innerWidth;
 
     const isGoogle = (h) => /(^|\.)google\.[a-z.]+$/i.test(h);
-    const isTarget = (h) => TARGETS.some(t => h === t || h.endsWith('.' + t));
+    // STRICT: exact host only (the domain typed by the user or its www. twin)
+    const isTarget = (h) => !!h && TARGETS.includes(h.replace(/[.]$/, ''));
     const hostOf = (u) => { try { return new URL(u, location.href).hostname.toLowerCase(); } catch (e) { return ''; } };
 
-    const destOf = (el) => {
-        const raws = [el.getAttribute('href'), el.getAttribute('data-href'), el.getAttribute('data-url'),
-                      el.getAttribute('data-original-click-url'), el.getAttribute('ping')].filter(Boolean);
-        let fallback = '';
-        for (const raw of raws) {
-            let u;
-            try { u = new URL(raw, location.href); } catch (e) { continue; }
-            const h = u.hostname.toLowerCase();
-            if (isGoogle(h)) {
-                for (const k of ['url', 'q', 'adurl', 'u', 'target']) {
-                    const v = u.searchParams.get(k);
-                    if (v && /^https?:/i.test(v)) return v;
-                }
-                if (!fallback) fallback = u.href;
-            } else {
-                return u.href;
+    // The destination a click REALLY goes to. If the element has an href, only the
+    // href counts (decoding Google's /url?q=... redirect); data-* attributes are
+    // only used for elements that have no href at all.
+    const resolve = (raw) => {
+        let u;
+        try { u = new URL(raw, location.href); } catch (e) { return ''; }
+        if (!/^https?:$/.test(u.protocol)) return '';
+        if (/(^|\.)(googleadservices|doubleclick|googlesyndication)\./i.test(u.hostname)) return '';
+        if (isGoogle(u.hostname.toLowerCase())) {
+            if (/^\/(aclk|pagead\/|adservice)/.test(u.pathname)) return '';  // ads are never clicked
+            for (const k of ['url', 'q', 'u', 'target']) {
+                const v = u.searchParams.get(k);
+                if (v && /^https?:/i.test(v)) return v;
             }
+            return u.href;  // Google-internal link (not the target)
         }
-        return fallback;
+        return u.href;
+    };
+    const destOf = (el) => {
+        const href = el.getAttribute('href');
+        if (href) return resolve(href);
+        for (const raw of [el.getAttribute('data-href'), el.getAttribute('data-url')]) {
+            if (raw) return resolve(raw);
+        }
+        return '';
     };
 
     const rectOf = (el) => {
@@ -333,44 +527,18 @@ _SNAPSHOT_JS = r"""(arg) => {
     const cands = [];
     let visibleLinks = 0;
 
-    // Signal 1: any clickable element whose destination is the target site
+    // Only elements whose REAL destination (href, or Google's /url?q= redirect
+    // target) is the exact target host are candidates. Text/keyword/brand-name
+    // matches are never clicked, so other websites cannot be opened by mistake.
     const clickables = document.querySelectorAll('a[href], [data-href], [data-url], [role="link"]');
     for (const el of clickables) {
         if (!rendered(el)) continue;
+        if (el.closest('#tads, #tadsb, #bottomads, [data-text-ad], [data-ad-slot], [aria-label="Ads"], [aria-label="Sponsored"]')) continue;
         const view = inView(el);
         if (view) visibleLinks++;
         const dest = destOf(el);
         if (!dest || !isTarget(hostOf(dest)) || (excluded && excluded.includes(dest))) continue;
         cands.push({ el, dest, view, title: !!el.querySelector('h3, [role="heading"]'), method: 'link' });
-    }
-
-    // Signal 2: breadcrumb / cite / span text naming the target site
-    if (!cands.length) {
-        for (const el of document.querySelectorAll('cite, span, div, p, a, h3')) {
-            const txt = (el.textContent || '').trim();
-            if (txt.length > 250 || (!BREADCRUMB.test(txt) && !TOKEN_RE.test(txt)) || !rendered(el)) continue;
-            let link = el.closest('a[href], [data-href], [role="link"]');
-            if (!link) {
-                link = el.querySelector('a[href], [data-href], [role="link"]');
-            }
-            if (!link) {
-                let node = el.parentElement;
-                for (let i = 0; node && i < 10 && !link; i++, node = node.parentElement) {
-                    const titled = Array.from(node.querySelectorAll('a[href], [data-href], [role="link"]'))
-                        .filter(a => a.querySelector('h3, [role="heading"]'));
-                    if (titled.length === 1) link = titled[0];
-                    else if (titled.length > 1) { link = titled[0]; break; }
-                }
-            }
-            const targetEl = link || el;
-            if (!rendered(targetEl)) continue;
-            const dest = link ? destOf(link) : '';
-            const h = hostOf(dest);
-            if (h && !isGoogle(h) && !isTarget(h)) continue;
-            const finalDest = isTarget(h) ? dest : baseUrl;
-            if (excluded && excluded.includes(finalDest) && isTarget(h)) continue;
-            cands.push({ el: targetEl, dest: finalDest, view: inView(targetEl), title: true, method: 'breadcrumb' });
-        }
     }
 
     cands.sort((a, b) => (b.view - a.view) || (b.title - a.title));
@@ -380,7 +548,7 @@ _SNAPSHOT_JS = r"""(arg) => {
     let mentions = [];
     if (!hit) {
         const body = (document.body && document.body.innerText) || '';
-        const re = new RegExp(ESC_TOKEN, 'ig');
+        const re = new RegExp(ESC_ROOT, 'ig');
         let m;
         while ((m = re.exec(body)) && mentions.length < 3) {
             mentions.push(body.slice(Math.max(0, m.index - 40), m.index + 50).replace(/\s+/g, ' '));
@@ -528,15 +696,37 @@ def scan_results_for_target(
     return None
 
 
+def resolve_click_destination(raw: str, base: str = "") -> str:
+    """Where a result link really goes: its href, with Google /url?q=... redirects decoded."""
+    if not raw:
+        return ""
+    try:
+        u = urlparse(urljoin(base or "https://www.google.com/", raw))
+    except Exception:
+        return ""
+    if u.scheme not in ("http", "https"):
+        return ""
+    if is_google_internal_host(u.hostname or ""):
+        if (u.path or "/").startswith(_GOOGLE_AD_PATHS):
+            return ""  # ad click: never treated as the target
+        qs = parse_qs(u.query)
+        for k in ("url", "q", "adurl", "u", "target"):
+            for v in qs.get(k, []):
+                if v.lower().startswith(("http://", "https://")):
+                    return v
+    return u.geturl()
+
+
 def open_marked_target(page, context, dest: str | None = None, referer: str | None = None,
                        say_fn=None, wait_s: float = 15.0, target_info: dict | None = None):
     """
     Scroll to and click the element tagged by the last snapshot. Returns the page
-    showing the target website (same tab or new tab).
+    showing the target website (same tab or new tab), or None.
 
-    Compulsory visit: if the click is intercepted or Google does not navigate,
-    it retries with a DOM click and finally opens `dest` directly (with the
-    Google results page as referer).
+    Strict: the element is re-checked right before the click, and it is clicked
+    ONLY if its real destination is the exact target host. Any tab that ends up
+    on another website is closed. If the click does not navigate, the target
+    URL itself is opened directly (with the Google results page as referer).
     """
     say = say_fn or (lambda _m: None)
     t_info = target_info or normalize_target(dest or BASE_URL)
@@ -544,7 +734,32 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
     el = page.locator("[data-ca-target='1']").first
     pages_before = list(context.pages)
 
+    if not dest or not is_allowed_site(dest, allowed):
+        say(f"    🚫 Not clicking: {dest or 'link'} is not {t_info.get('root')}")
+        return None
+    try:
+        raw = el.evaluate("(e) => e.getAttribute('href') || e.getAttribute('data-href') || e.getAttribute('data-url') || ''")
+    except Exception:
+        raw = ""
+    real_dest = resolve_click_destination(raw, page.url or "")
+    if not is_allowed_site(real_dest, allowed):
+        say(f"    🚫 Not clicking: marked result really points to {real_dest or 'an unknown page'}, "
+            f"not {t_info.get('root')}")
+        return None
+
+    def close_offsite_tabs():
+        for p in list(context.pages):
+            if p is page or p in pages_before:
+                continue
+            u = p.url or ""
+            if u.startswith("http") and not is_allowed_site(u, allowed):
+                try:
+                    p.close()
+                except Exception:
+                    pass
+
     def reached():
+        close_offsite_tabs()
         for p in context.pages:
             if p not in pages_before and is_allowed_site(p.url or "", allowed):
                 p.bring_to_front()
@@ -565,7 +780,7 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
                 return r
         return None
 
-    # 1) Real click on the result
+    # 1) Real click on the verified result
     try:
         el.scroll_into_view_if_needed(timeout=4000)
         page.evaluate("() => { const e = document.querySelector('[data-ca-target=\"1\"]');"
@@ -601,14 +816,13 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
                 pass
 
     # 3) Compulsory: open the target directly
-    if dest and is_allowed_site(dest, allowed):
-        say(f"    click did not navigate — opening {dest} directly")
-        try:
-            page.goto(dest, referer=referer, wait_until="domcontentloaded", timeout=35000)
-        except Exception:
-            pass
-        if is_allowed_site(page.url or "", allowed):
-            return page
+    say(f"    click did not navigate — opening {dest} directly")
+    try:
+        page.goto(dest, referer=referer, wait_until="domcontentloaded", timeout=35000)
+    except Exception:
+        pass
+    if is_allowed_site(page.url or "", allowed):
+        return page
     return None
 
 
@@ -751,11 +965,14 @@ def _execute_worker_task(
             context = browser.new_context(
                 **mobile_device,
                 ignore_https_errors=True,
+                service_workers="block",  # SW requests would bypass the site guard
                 **context_geo_kwargs(geo),
             )
             context.add_init_script("""
                 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             """)
+            # Only Google + the exact target website may ever be opened in this window
+            guard = install_navigation_guard(context, allowed, lambda m: say(f"[Win #{worker_id + 1}]{m}"))
             page = context.new_page()
             page.set_default_navigation_timeout(35000)
             page.set_default_timeout(8000)
@@ -940,6 +1157,7 @@ def _execute_worker_task(
             wander_start = time.monotonic()
             wander_deadline = wander_start + seconds_per_page
             visited_wander_urls = [final_url.split("#")[0].rstrip("/")]
+            last_good_url = final_url  # where to return if the tab ever leaves the target
 
             while time.monotonic() < wander_deadline:
                 check_stop()
@@ -962,6 +1180,9 @@ def _execute_worker_task(
                     page.evaluate("(y) => window.scrollTo({top: y, behavior: 'smooth'})", current_y)
                     pause = random.uniform(1.5, 3.0)
                     nap(page, int(pause * 1000))
+                    # Watchdog: a page script/timer must never move us to another website
+                    if guard.ensure_on_target(page, last_good_url):
+                        break
 
                     if current_y >= page_height - 300:
                         direction = -1
@@ -982,19 +1203,18 @@ def _execute_worker_task(
                                 continue
                             if any(ext in raw_href.lower() for ext in ["apple.com", "google.com", "linkedin.com", "play.google"]):
                                 continue
+                            if a.get_attribute("download") is not None:
+                                continue
                             if raw_href.startswith("#") and len(raw_href) > 2:
                                 section_key = f"{page.url.split('#')[0]}{raw_href}"
                                 if section_key not in visited_wander_urls:
                                     candidates.append((a, section_key, True))
                                 continue
 
-                            if raw_href.startswith("/"):
-                                curr_h = urlparse(page.url or "").hostname or t_info["host"]
-                                full_cand = f"https://{curr_h}{raw_href}"
-                            elif raw_href.startswith("http"):
-                                full_cand = raw_href
-                            else:
-                                continue
+                            full_cand = urljoin(page.url or t_info["base_url"], raw_href)
+                            if target_attr := (a.get_attribute("target") or "").strip().lower():
+                                if target_attr not in ("_self", "_top", "_parent"):
+                                    continue  # avoid opening extra tabs
 
                             clean_cand = full_cand.split("#")[0].rstrip("/")
                             if is_allowed_site(clean_cand, allowed) and clean_cand not in visited_wander_urls:
@@ -1008,10 +1228,13 @@ def _execute_worker_task(
                         try:
                             target_anchor.scroll_into_view_if_needed()
                             page.wait_for_timeout(500)
-                            target_anchor.click(force=True, timeout=5000)
+                            # No force-click: Playwright verifies the link itself receives the
+                            # click (not an overlay/ad/banner sitting on top of it)
+                            target_anchor.click(timeout=5000)
                         except Exception:
                             try:
-                                page.evaluate("(el) => el.click()", target_anchor.element_handle())
+                                # DOM click goes to the verified anchor itself, never to an overlay
+                                target_anchor.evaluate("(el) => el.click()")
                             except Exception:
                                 pass
 
@@ -1021,6 +1244,9 @@ def _execute_worker_task(
                                 page.wait_for_load_state("domcontentloaded", timeout=15000)
                             except Exception:
                                 pass
+                        # Close stray tabs; return if this tab is not on the target
+                        if not guard.ensure_on_target(page, last_good_url):
+                            last_good_url = page.url
                         visited_wander_urls.append(target_next_url)
                         nap(page, random.randint(1500, 2500))
                 except AuditStopped:
