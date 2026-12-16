@@ -16,6 +16,7 @@ from urllib.parse import urlparse, urljoin, quote_plus, parse_qs, unquote
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options as ChromeOptions
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
@@ -1231,9 +1232,10 @@ def _wander_target_site(
 ) -> None:
     """
     Human-like site wandering:
-    - Smoothly scrolls up and down through sections
-    - Pauses on IPO graphs / charts (canvas, svg, chart containers)
-    - Clicks IPO items on lists/tables and explores internal pages & features
+    - Slowly scrolls down and up (supports both window and inner SPA scroll containers)
+    - Prioritizes and clicks 'HOT' marked IPOs, IPO list rows/cards, and feature pages
+    - Switches to newly opened target-domain tabs if an IPO opens in a new tab
+    - Scrolls each newly opened page down and up slowly and inspects IPO graphs/charts
     - Strictly keeps the browser on the target domain via SiteGuard
     """
     wander_deadline = time.monotonic() + seconds_per_page
@@ -1241,137 +1243,313 @@ def _wander_target_site(
     clicked_ipo_keys: set[str] = set()
     last_good_url = start_url
 
-    def inspect_graphs_on_page():
-        if wander_deadline - time.monotonic() < 3:
+    _RAF_GLIDE_JS = r"""async (arg) => {
+        const delta = arg.delta || 0;
+        const duration = Math.max(250, arg.duration || 850);
+        const se = document.scrollingElement || document.documentElement;
+        const candidates = [];
+        if (se) candidates.push(se);
+        if (document.documentElement && document.documentElement !== se) candidates.push(document.documentElement);
+        if (document.body && document.body !== se) candidates.push(document.body);
+        for (const el of document.querySelectorAll('main, #root, #app, div, section')) {
+            const cs = getComputedStyle(el);
+            if (/(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 20) {
+                candidates.push(el);
+            }
+        }
+        let targetEl = null, startY = 0, maxY = 0;
+        for (const el of candidates) {
+            const m = el.scrollHeight - el.clientHeight;
+            if (m <= 20) continue;
+            const cur = el.scrollTop;
+            if ((delta > 0 && cur < m - 2) || (delta < 0 && cur > 2)) {
+                targetEl = el;
+                startY = cur;
+                maxY = m;
+                break;
+            }
+        }
+        if (!targetEl) {
+            return { moved: false, before: 0, after: 0, maxY: 0 };
+        }
+        const goalY = Math.max(0, Math.min(startY + delta, maxY));
+        const dist = goalY - startY;
+        if (Math.abs(dist) < 2) {
+            return { moved: false, before: Math.round(startY), after: Math.round(startY), maxY: Math.round(maxY) };
+        }
+        const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+        await new Promise((resolve) => {
+            const t0 = performance.now();
+            const step = (now) => {
+                const p = Math.min(1, (now - t0) / duration);
+                targetEl.scrollTop = startY + dist * ease(p);
+                if (p < 1) {
+                    requestAnimationFrame(step);
+                } else {
+                    resolve();
+                }
+            };
+            requestAnimationFrame(step);
+        });
+        const afterY = Math.round(targetEl.scrollTop);
+        return { moved: afterY !== Math.round(startY), before: Math.round(startY), after: afterY, maxY: Math.round(maxY) };
+    }"""
+
+    _RAF_CENTER_EL_JS = r"""async (el) => {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        const dy = (r.top + r.height / 2) - (window.innerHeight / 2);
+        if (Math.abs(dy) < 40) return;
+        const se = document.scrollingElement || document.documentElement;
+        let scroller = se;
+        if (!se || se.scrollHeight <= window.innerHeight + 20) {
+            for (const c of document.querySelectorAll('main, #root, #app, div, section')) {
+                const cs = getComputedStyle(c);
+                if (/(auto|scroll)/.test(cs.overflowY) && c.scrollHeight > c.clientHeight + 20 && c.contains(el)) {
+                    scroller = c;
+                    break;
+                }
+            }
+        }
+        if (!scroller) return;
+        const startY = scroller.scrollTop;
+        const maxY = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const goalY = Math.max(0, Math.min(startY + dy, maxY));
+        const dist = goalY - startY;
+        const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+        await new Promise((resolve) => {
+            const t0 = performance.now();
+            const dur = 480;
+            const step = (now) => {
+                const p = Math.min(1, (now - t0) / dur);
+                scroller.scrollTop = startY + dist * ease(p);
+                if (p < 1) requestAnimationFrame(step);
+                else resolve();
+            };
+            requestAnimationFrame(step);
+        });
+    }"""
+
+    def slow_scroll_page(down_steps: int = 3, up_steps: int = 2):
+        """Native 60fps cubic-eased slow glide down and back up the page."""
+        for _ in range(down_steps):
+            if time.monotonic() >= wander_deadline:
+                return
+            check_stop()
+            delta = random.randint(240, 380)
+            dur = random.randint(850, 1250)
+            res = _eval_async_js(driver, _RAF_GLIDE_JS, {"delta": delta, "duration": dur}) or {}
+            nap(random.randint(450, 800))
+            if guard.ensure_on_target(driver, last_good_url):
+                return
+            if not res.get("moved"):
+                break
+
+        for _ in range(up_steps):
+            if time.monotonic() >= wander_deadline:
+                return
+            check_stop()
+            delta = -random.randint(240, 380)
+            dur = random.randint(850, 1250)
+            res = _eval_async_js(driver, _RAF_GLIDE_JS, {"delta": delta, "duration": dur}) or {}
+            nap(random.randint(400, 750))
+            if guard.ensure_on_target(driver, last_good_url):
+                return
+            if not res.get("moved") or res.get("after", 0) <= 5:
+                break
+
+    _COLLECT_WANDER_JS = r"""(arg) => {
+        const allowed = (arg.allowed || []).map(h => h.toLowerCase());
+        const visited = new Set(arg.visited || []);
+        const clickedKeys = new Set(arg.clickedKeys || []);
+        const baseUrl = arg.baseUrl || location.origin;
+
+        document.querySelectorAll('[data-ca-w]').forEach(e => e.removeAttribute('data-ca-w'));
+        document.querySelectorAll('[data-ca-chart]').forEach(e => e.removeAttribute('data-ca-chart'));
+
+        const isVisible = (el) => {
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+        };
+        const isAllowedUrl = (u) => {
+            try {
+                const p = new URL(u, location.href);
+                if (!/^https?:$/.test(p.protocol)) return false;
+                const h = p.hostname.toLowerCase().replace(/[.]$/, '');
+                return allowed.includes(h);
+            } catch (e) { return false; }
+        };
+        const isHot = (txt, cls) => /\bhot\b|🔥|\blive\b|\btrending\b/i.test((txt || '') + ' ' + (cls || ''));
+
+        const hotIpos = [], ipos = [], buttons = [], links = [];
+        let chartCount = 0;
+
+        // Tag visible charts/graphs
+        for (const c of document.querySelectorAll("canvas, svg[class*='chart'], svg[class*='recharts'], [class*='chart'], [class*='graph'], [id*='chart'], [id*='graph'], [class*='apexcharts']")) {
+            if (chartCount >= 5) break;
+            if (!isVisible(c)) continue;
+            const r = c.getBoundingClientRect();
+            if (r.width >= 120 && r.height >= 80) {
+                c.setAttribute('data-ca-chart', String(chartCount));
+                chartCount++;
+            }
+        }
+
+        // Collect links (fast single pass in DOM)
+        for (const a of document.querySelectorAll('a[href]')) {
+            if (!isVisible(a)) continue;
+            const raw = (a.getAttribute('href') || '').trim();
+            if (!raw || /^(javascript:|mailto:|tel:)/i.test(raw)) continue;
+            if (/(apple\.com|google\.com|linkedin\.com|play\.google|twitter\.com|facebook\.com)/i.test(raw)) continue;
+            if (a.hasAttribute('download')) continue;
+
+            if (raw.startsWith('#') && raw.length > 2) {
+                const key = location.href.split('#')[0] + raw;
+                if (!visited.has(key) && links.length < 15) {
+                    const tag = 'lnk-' + links.length;
+                    a.setAttribute('data-ca-w', tag);
+                    links.push({ tag, key, isSection: true, label: (a.innerText || raw).trim().slice(0, 35) });
+                }
+                continue;
+            }
+            let full;
+            try { full = new URL(raw, location.href).href; } catch (e) { continue; }
+            const clean = full.split('#')[0].replace(/\/$/, '');
+            if (!isAllowedUrl(clean) || visited.has(clean)) continue;
+
+            const txt = (a.innerText || '').replace(/\s+/g, ' ').trim();
+            const parentTxt = a.parentElement ? (a.parentElement.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120) : txt;
+            const cls = a.className || '';
+            const combined = txt + ' ' + parentTxt;
+
+            if (isHot(combined, cls) && hotIpos.length < 12) {
+                const tag = 'hot-' + hotIpos.length;
+                a.setAttribute('data-ca-w', tag);
+                hotIpos.push({ tag, key: clean, isSection: false, label: '🔥 HOT IPO: ' + (txt || clean).slice(0, 35) });
+            } else if ((/ipo/i.test(clean) || /ipo/i.test(combined) || a.closest('table, tbody')) && ipos.length < 15) {
+                const tag = 'ipo-' + ipos.length;
+                a.setAttribute('data-ca-w', tag);
+                ipos.push({ tag, key: clean, isSection: false, label: 'IPO: ' + (txt || clean).slice(0, 35) });
+            } else if (links.length < 15) {
+                const tag = 'lnk-' + links.length;
+                a.setAttribute('data-ca-w', tag);
+                links.push({ tag, key: clean, isSection: false, label: (txt || clean).slice(0, 35) });
+            }
+        }
+
+        // Collect clickable IPO cards/rows without <a>
+        for (const row of document.querySelectorAll("table tbody tr, [role='row'], [class*='ipo'][role='button'], [class*='ipo-card'], [data-href*='ipo'], div[class*='cursor-pointer']")) {
+            if (!isVisible(row)) continue;
+            if (row.querySelector('a[href]')) continue;
+            const txt = (row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+            if (!txt || clickedKeys.has(txt)) continue;
+            const cls = row.className || '';
+            if (isHot(txt, cls) && hotIpos.length < 12) {
+                const tag = 'hot-' + hotIpos.length;
+                row.setAttribute('data-ca-w', tag);
+                hotIpos.push({ tag, key: txt, isSection: false, label: '🔥 HOT IPO row: ' + txt.slice(0, 35) });
+            } else if (/ipo|ltd|limited|gmp|sme|mainboard/i.test(txt) && ipos.length < 15) {
+                const tag = 'ipo-' + ipos.length;
+                row.setAttribute('data-ca-w', tag);
+                ipos.push({ tag, key: txt, isSection: false, label: 'IPO row: ' + txt.slice(0, 35) });
+            }
+        }
+
+        // Collect safe interactive buttons / tabs (avoid auth/submit/close)
+        for (const btn of document.querySelectorAll("button, [role='tab'], [role='button']")) {
+            if (buttons.length >= 12) break;
+            if (!isVisible(btn) || btn.disabled) continue;
+            const txt = (btn.innerText || '').replace(/\s+/g, ' ').trim();
+            if (!txt || txt.length > 40 || clickedKeys.has('btn:' + txt)) continue;
+            if (/sign\s*in|log\s*in|sign\s*up|register|submit|close|dismiss|accept|reject|cookie/i.test(txt)) continue;
+            const tag = 'btn-' + buttons.length;
+            btn.setAttribute('data-ca-w', tag);
+            buttons.push({ tag, key: 'btn:' + txt, isSection: true, label: 'Button: ' + txt.slice(0, 30) });
+        }
+
+        return { hotIpos, ipos, buttons, links, chartCount };
+    }"""
+
+    def inspect_graphs_on_page(chart_count: int):
+        if chart_count <= 0 or wander_deadline - time.monotonic() < 2.5:
             return
         try:
-            charts = driver.find_elements(
-                By.CSS_SELECTOR,
-                "canvas, svg[class*='chart'], svg[class*='recharts'], [class*='chart'], [class*='graph'], [id*='chart'], [id*='graph'], [class*='apexcharts']",
-            )
-            visible_charts = []
-            for c in charts:
-                try:
-                    if c.is_displayed() and c.size.get("width", 0) >= 120 and c.size.get("height", 0) >= 80:
-                        visible_charts.append(c)
-                except Exception:
-                    continue
-            if visible_charts:
-                chart = random.choice(visible_charts[:4])
+            idx = random.randint(0, min(chart_count - 1, 3))
+            els = driver.find_elements(By.CSS_SELECTOR, f"[data-ca-chart='{idx}']")
+            if els:
                 say(f"{worker_label} 📊 Inspecting IPO chart / graph...")
-                driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", chart)
-                nap(random.randint(1800, 3000))
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});", els[0])
+                nap(random.randint(1200, 2200))
                 guard.ensure_on_target(driver, last_good_url)
         except AuditStopped:
             raise
         except Exception:
             pass
 
-    def collect_wander_targets():
-        ipo_targets = []
-        feature_targets = []
-        cur_url = driver.current_url or base_url
+    # Initial slow scroll down & up on the landing page
+    say(f"{worker_label} 👇 Scrolling landing page slowly down and up...")
+    slow_scroll_page(down_steps=3, up_steps=2)
 
-        # 1) Links (a[href]) categorized into IPO links vs feature/section links
-        for a in driver.find_elements(By.CSS_SELECTOR, "a[href]"):
-            try:
-                if not a.is_displayed():
-                    continue
-                raw_href = (a.get_attribute("href") or "").strip()
-                if not raw_href or raw_href.startswith(("javascript:", "mailto:", "tel:")):
-                    continue
-                if any(ext in raw_href.lower() for ext in ["apple.com", "google.com", "linkedin.com", "play.google", "twitter.com", "facebook.com"]):
-                    continue
-                if a.get_attribute("download") is not None:
-                    continue
-                target_attr = (a.get_attribute("target") or "").strip().lower()
-                if target_attr and target_attr not in ("_self", "_top", "_parent"):
-                    continue
-
-                if raw_href.startswith("#") and len(raw_href) > 2:
-                    key = f"{cur_url.split('#')[0]}{raw_href}"
-                    if key not in visited_urls:
-                        feature_targets.append((a, key, True, "section"))
-                    continue
-
-                full_cand = urljoin(cur_url, raw_href)
-                clean_cand = full_cand.split("#")[0].rstrip("/")
-                if not is_allowed_site(clean_cand, allowed) or clean_cand in visited_urls:
-                    continue
-
-                txt = (a.text or "").strip().lower()
-                href_low = clean_cand.lower()
-                if "ipo" in href_low or "ipo" in txt or a.find_elements(By.XPATH, "./ancestor::table | ./ancestor::tbody"):
-                    ipo_targets.append((a, clean_cand, False, f"IPO: {txt[:35] or clean_cand}"))
-                else:
-                    feature_targets.append((a, clean_cand, False, txt[:35] or clean_cand))
-            except Exception:
-                continue
-
-        # 2) Clickable IPO rows/cards (e.g. React/SPA table rows or cards without <a>)
-        for row in driver.find_elements(By.CSS_SELECTOR, "table tbody tr, [class*='ipo'][role='button'], [class*='ipo-card'], [data-href*='ipo']"):
-            try:
-                if not row.is_displayed():
-                    continue
-                txt = " ".join((row.text or "").split())[:50]
-                if not txt or txt in clicked_ipo_keys:
-                    continue
-                if row.find_elements(By.CSS_SELECTOR, "a[href]"):
-                    continue  # already captured as an <a> link above
-                ipo_targets.append((row, txt, False, f"IPO row: {txt[:35]}"))
-            except Exception:
-                continue
-
-        return ipo_targets, feature_targets
-
+    clicks_done = 0
     while time.monotonic() < wander_deadline:
         check_stop()
-        try:
-            page_height = driver.execute_script(
-                "return Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.scrollHeight, 1000);"
-            )
-        except Exception:
-            page_height = 2000
-
-        current_y = 0
-        direction = 1
-        scroll_cycles = random.randint(2, 5)
-
-        for _ in range(scroll_cycles):
-            if time.monotonic() >= wander_deadline:
-                break
-            step = random.randint(160, 320) * direction
-            current_y = max(0, min(current_y + step, page_height))
-            driver.execute_script("window.scrollTo({top: arguments[0], behavior: 'smooth'});", current_y)
-            nap(int(random.uniform(1.2, 2.5) * 1000))
-            if guard.ensure_on_target(driver, last_good_url):
-                break
-            if current_y >= page_height - 300:
-                direction = -1
-                nap(900)
-            elif current_y <= 120:
-                direction = 1
-
-        if time.monotonic() >= wander_deadline:
-            break
-
-        # Pause to view any IPO graph/chart on the current page
-        inspect_graphs_on_page()
-        if wander_deadline - time.monotonic() <= 4:
+        if wander_deadline - time.monotonic() <= 2.5:
             break
 
         try:
-            ipo_targets, feature_targets = collect_wander_targets()
-            pool = ipo_targets if ipo_targets and (not feature_targets or random.random() < 0.65) else feature_targets
-            if not pool:
-                pool = ipo_targets or feature_targets
+            cur_url = driver.current_url or base_url
+            scan = _eval_js(
+                driver,
+                _COLLECT_WANDER_JS,
+                {
+                    "allowed": allowed,
+                    "visited": list(visited_urls),
+                    "clickedKeys": list(clicked_ipo_keys),
+                    "baseUrl": base_url,
+                },
+            ) or {}
+            inspect_graphs_on_page(scan.get("chartCount", 0))
+            if wander_deadline - time.monotonic() <= 2.5:
+                break
 
-            if pool:
-                target_el, target_key, is_section, label_txt = random.choice(pool[:15])
-                say(f"{worker_label} 🖱️ Clicking {label_txt}...")
+            hot = scan.get("hotIpos") or []
+            ipos = scan.get("ipos") or []
+            btns = scan.get("buttons") or []
+            lnks = scan.get("links") or []
+
+            # Pick: HOT IPO first, then IPO list item, then alternate buttons and links (1-2+ clicks)
+            if hot:
+                choice = random.choice(hot[:6])
+            elif ipos and (clicks_done == 0 or not btns or random.random() < 0.55):
+                choice = random.choice(ipos[:8])
+            elif btns and (clicks_done % 2 == 1 or not lnks):
+                choice = random.choice(btns[:8])
+            elif lnks:
+                choice = random.choice(lnks[:10])
+            else:
+                slow_scroll_page(down_steps=2, up_steps=2)
+                continue
+
+            els = driver.find_elements(By.CSS_SELECTOR, f"[data-ca-w='{choice['tag']}']")
+            if not els:
+                slow_scroll_page(down_steps=2, up_steps=1)
+                continue
+            target_el = els[0]
+            target_key = choice["key"]
+            is_section = choice.get("isSection", False)
+
+            say(f"{worker_label} 🖱️ Clicking {choice['label']}...")
+            handles_before = set(driver.window_handles)
+            prev_url = cur_url
+
+            try:
+                _eval_async_js(driver, _RAF_CENTER_EL_JS, target_el)
+                nap(280)
+                ActionChains(driver).move_to_element(target_el).pause(0.15).click().perform()
+            except Exception:
                 try:
-                    driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", target_el)
-                    time.sleep(0.5)
                     target_el.click()
                 except Exception:
                     try:
@@ -1379,22 +1557,77 @@ def _wander_target_site(
                     except Exception:
                         pass
 
-                nap(1400)
-                if not is_section:
-                    _wait_ready(driver, 15.0)
-                if not guard.ensure_on_target(driver, last_good_url):
-                    last_good_url = driver.current_url or last_good_url
-                if target_key.startswith("http"):
-                    visited_urls.add(target_key)
-                else:
-                    clicked_ipo_keys.add(target_key)
-                inspect_graphs_on_page()
-                nap(random.randint(1200, 2200))
+            clicks_done += 1
+            nap(1100)
+
+            handles_after = list(driver.window_handles)
+            new_handles = [h for h in handles_after if h not in handles_before]
+            if new_handles:
+                for nh in new_handles:
+                    try:
+                        driver.switch_to.window(nh)
+                        if is_allowed_site(driver.current_url or "", allowed):
+                            break
+                    except Exception:
+                        pass
+
+            if not is_section:
+                _wait_ready(driver, 12.0)
+
+            if not guard.ensure_on_target(driver, last_good_url):
+                last_good_url = driver.current_url or last_good_url
+            if target_key.startswith("http"):
+                visited_urls.add(target_key)
+            else:
+                clicked_ipo_keys.add(target_key)
+
+            new_url = driver.current_url or prev_url
+            say(f"{worker_label} 📄 Active page: {new_url} — scrolling up and down slowly...")
+            slow_scroll_page(down_steps=3, up_steps=2)
         except AuditStopped:
             raise
         except Exception as w_err:
             say(f"{worker_label} Wander notice: {w_err}")
-            nap(1200)
+            nap(800)
+
+
+def _run_window_wander_worker(
+    driver,
+    guard: SiteGuard,
+    start_url: str,
+    allowed: list[str],
+    base_url: str,
+    seconds_per_page: int,
+    worker_id: int,
+    say,
+    nap,
+    check_stop,
+) -> None:
+    """Run wandering in a dedicated per-window worker thread so concurrent windows never block each other."""
+    err_holder: list[Exception] = []
+
+    def _runner():
+        try:
+            _wander_target_site(
+                driver=driver,
+                guard=guard,
+                start_url=start_url,
+                allowed=allowed,
+                base_url=base_url,
+                seconds_per_page=seconds_per_page,
+                worker_label=f"[Win #{worker_id + 1}]",
+                say=say,
+                nap=nap,
+                check_stop=check_stop,
+            )
+        except Exception as exc:
+            err_holder.append(exc)
+
+    t = threading.Thread(target=_runner, name=f"WanderWorker-Win{worker_id + 1}", daemon=True)
+    t.start()
+    t.join(timeout=max(10.0, seconds_per_page + 20.0))
+    if err_holder:
+        raise err_holder[0]
 
 
 def _execute_worker_task(
@@ -1662,17 +1895,16 @@ def _execute_worker_task(
                         completed = True
                         break
 
-            # Wander the target site like a real human: scroll up/down, inspect graphs,
-            # click IPO items from lists, and explore internal pages & features.
-            say(f"[Win #{worker_id + 1}] Wandering {final_url} for {seconds_per_page} seconds (IPOs, graphs & features)...")
-            _wander_target_site(
+            # Launch a dedicated wander worker thread for this opened window
+            say(f"[Win #{worker_id + 1}] Wandering {final_url} for {seconds_per_page} seconds (dedicated worker)...")
+            _run_window_wander_worker(
                 driver=driver,
                 guard=guard,
                 start_url=final_url,
                 allowed=allowed,
                 base_url=t_info["base_url"],
                 seconds_per_page=seconds_per_page,
-                worker_label=f"[Win #{worker_id + 1}]",
+                worker_id=worker_id,
                 say=say,
                 nap=nap,
                 check_stop=check_stop,
