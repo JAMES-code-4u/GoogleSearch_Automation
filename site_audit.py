@@ -534,19 +534,37 @@ _SNAPSHOT_JS = r"""(arg) => {
         }
         return u.href;
     };
+    const BREADCRUMB_RE = new RegExp('^(?:https?:\\/\\/)?(?:www\\.)?' + ESC_ROOT + '(?:\\s|\\/|›|$)', 'i');
+
     const destOf = (el) => {
-        const href = el.getAttribute('href');
-        if (href) return resolve(href);
-        for (const raw of [el.getAttribute('data-href'), el.getAttribute('data-url')]) {
-            if (raw) return resolve(raw);
+        const attrs = [
+            el.getAttribute('href'),
+            el.getAttribute('data-href'),
+            el.getAttribute('data-url'),
+            el.getAttribute('data-lpage'),
+            el.getAttribute('data-original-click-url'),
+            el.getAttribute('ping'),
+        ].filter(Boolean);
+        let fallback = '';
+        for (const raw of attrs) {
+            const r = resolve(raw);
+            if (!r) continue;
+            const h = hostOf(r);
+            if (isTarget(h)) return r;
+            if (!isGoogle(h) && !fallback) fallback = r;
+            if (!fallback) fallback = r;
         }
-        return '';
+        return fallback;
     };
 
     const rectOf = (el) => {
+        const b = el.getBoundingClientRect();
+        if (b && b.width > 1 && b.height > 1) return b;
         let rects = Array.from(el.getClientRects()).filter(r => r.width > 1 && r.height > 1);
         if (!rects.length) {
             for (const c of el.querySelectorAll('*')) {
+                const cb = c.getBoundingClientRect();
+                if (cb && cb.width > 1 && cb.height > 1) return cb;
                 rects = Array.from(c.getClientRects()).filter(r => r.width > 1 && r.height > 1);
                 if (rects.length) break;
             }
@@ -555,7 +573,7 @@ _SNAPSHOT_JS = r"""(arg) => {
     };
     const rendered = (el) => {
         const cs = getComputedStyle(el);
-        return cs.display !== 'none' && cs.visibility !== 'hidden' && !!rectOf(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0' && !!rectOf(el);
     };
     const inView = (el) => {
         const r = rectOf(el);
@@ -563,14 +581,13 @@ _SNAPSHOT_JS = r"""(arg) => {
     };
 
     document.querySelectorAll('[data-ca-target]').forEach(e => e.removeAttribute('data-ca-target'));
+    document.querySelectorAll('[data-ca-method]').forEach(e => e.removeAttribute('data-ca-method'));
     const cands = [];
     let visibleLinks = 0;
 
-    // Only elements whose REAL destination (href, or Google's /url?q= redirect
-    // target) has a host that EXACTLY matches TARGETS are candidates.
-    // Websites that merely contain the keyword in their title/path/snippet are
-    // skipped so we scroll ahead without ever clicking a wrong domain.
-    const clickables = document.querySelectorAll('a[href], [data-href], [data-url], [role="link"]');
+    // Signal 1: Any clickable element whose REAL destination (href, data-*, ping, or decoded
+    // Google /url?q= redirect) has a host that EXACTLY matches TARGETS.
+    const clickables = document.querySelectorAll('a[href], a[ping], [data-href], [data-url], [data-lpage], [role="link"]');
     for (const el of clickables) {
         if (!rendered(el)) continue;
         if (el.closest('#tads, #tadsb, #bottomads, [data-text-ad], [data-ad-slot], [aria-label="Ads"], [aria-label="Sponsored"]')) continue;
@@ -580,14 +597,45 @@ _SNAPSHOT_JS = r"""(arg) => {
         if (!dest) continue;
         const destHost = hostOf(dest);
         if (!isTarget(destHost) || (excluded && excluded.includes(dest))) continue;
-        const inResults = !!el.closest('#rso, #search, #center_col');
+        const inResults = !!el.closest('#rso, #search, #center_col, #main');
         const hasTitle = !!el.querySelector('h3, [role="heading"]');
         cands.push({ el, dest, view, inResults, title: hasTitle, method: 'link' });
     }
 
+    // Signal 2: Google mobile/desktop breadcrumb or <cite> whose domain EXACTLY matches TARGETS
+    // (used when Google wraps the card click in a JS handler or #/internal URL).
+    if (!cands.length) {
+        for (const el of document.querySelectorAll('cite, span, div')) {
+            const txt = (el.textContent || '').trim();
+            if (!txt || txt.length > 180 || !BREADCRUMB_RE.test(txt) || !rendered(el)) continue;
+            if (el.closest('#tads, #tadsb, #bottomads, [data-text-ad], [data-ad-slot], [aria-label="Ads"], [aria-label="Sponsored"]')) continue;
+            let link = el.closest('a[href], a[ping], [data-href], [data-url], [role="link"]');
+            if (!link) {
+                let node = el.parentElement;
+                for (let i = 0; node && i < 10 && !link; i++, node = node.parentElement) {
+                    const titled = Array.from(node.querySelectorAll('a[href], [data-href], [role="link"]'))
+                        .filter(a => a.querySelector('h3, [role="heading"]'));
+                    if (titled.length === 1) link = titled[0];
+                    else if (titled.length > 1) break;
+                }
+            }
+            if (!link || !rendered(link)) continue;
+            const dest = destOf(link);
+            const h = hostOf(dest);
+            if (h && !isGoogle(h) && !isTarget(h)) continue;  // belongs to a different domain
+            const finalDest = isTarget(h) ? dest : baseUrl;
+            if (excluded && excluded.includes(finalDest)) continue;
+            const inResults = !!link.closest('#rso, #search, #center_col, #main');
+            cands.push({ el: link, dest: finalDest, view: inView(link), inResults, title: true, method: 'breadcrumb' });
+        }
+    }
+
     cands.sort((a, b) => (b.inResults - a.inResults) || (b.title - a.title) || (b.view - a.view));
     const hit = cands[0] || null;
-    if (hit) hit.el.setAttribute('data-ca-target', '1');
+    if (hit) {
+        hit.el.setAttribute('data-ca-target', '1');
+        hit.el.setAttribute('data-ca-method', hit.method);
+    }
 
     let mentions = [];
     if (!hit) {
@@ -998,20 +1046,33 @@ def open_marked_target(driver, dest: str | None = None, referer: str | None = No
         say(f"    🚫 Not clicking: {dest or 'link'} is not {t_info.get('root')}")
         return None
     try:
-        raw = driver.execute_script(
-            "return arguments[0].getAttribute('href') || arguments[0].getAttribute('data-href') || arguments[0].getAttribute('data-url') || '';",
+        raw_vals = driver.execute_script(
+            """const e = arguments[0];
+               return {
+                   method: e.getAttribute('data-ca-method') || '',
+                   urls: [e.getAttribute('href'), e.getAttribute('data-href'), e.getAttribute('data-url'),
+                          e.getAttribute('data-lpage'), e.getAttribute('data-original-click-url'), e.getAttribute('ping')].filter(Boolean)
+               };""",
             el,
-        )
+        ) or {}
     except Exception:
-        raw = ""
+        raw_vals = {}
     try:
         cur_u = driver.current_url or ""
     except Exception:
         cur_u = ""
-    real_dest = resolve_click_destination(raw, cur_u)
-    if not is_allowed_site(real_dest, allowed):
-        say(f"    🚫 Not clicking: marked result really points to {real_dest or 'an unknown page'}, "
-            f"not {t_info.get('root')}")
+    method = raw_vals.get("method", "")
+    resolved_urls = [resolve_click_destination(u, cur_u) for u in raw_vals.get("urls", [])]
+    matching_dest = next((u for u in resolved_urls if is_allowed_site(u, allowed)), "")
+    external_wrong = next(
+        (u for u in resolved_urls if u.startswith(("http://", "https://")) and not is_allowed_site(u, allowed) and not is_google_internal_host(urlparse(u).hostname or "")),
+        "",
+    )
+    if external_wrong and not matching_dest:
+        say(f"    🚫 Not clicking: marked result really points to {external_wrong}, not {t_info.get('root')}")
+        return None
+    if not matching_dest and method != "breadcrumb":
+        say(f"    🚫 Not clicking: marked result really points to an unknown page, not {t_info.get('root')}")
         return None
 
     def close_offsite_tabs():
