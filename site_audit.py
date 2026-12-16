@@ -14,20 +14,18 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse, urljoin, quote_plus, parse_qs, unquote
 
-# Ensure Playwright browser path is persistent and does NOT point to temporary _MEIPASS
-if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-    exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-    for name in ("ms-playwright", "browsers"):
-        cand = exe_dir / name
-        if cand.exists():
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(cand)
-            break
-    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(local_app, "ms-playwright")
-
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options as ChromeOptions
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import (
+    TimeoutException as SeleniumTimeoutError,
+    WebDriverException as SeleniumError,
+    NoSuchElementException,
+    StaleElementReferenceException,
+)
 
 from proxy_manager import MODE_LOCAL, build_search_url, context_geo_kwargs, search_profile
 
@@ -109,12 +107,45 @@ BLOCK_TEXT_MARKERS = (
 )
 
 
-def detect_google_block(page, response=None) -> str | None:
+def _eval_js(driver, fn_src: str, *args):
+    """Invoke a JS function expression `(arg) => { ... }` via Selenium execute_script."""
+    return driver.execute_script(f"return ({fn_src}).apply(null, arguments);", *args)
+
+
+def _eval_async_js(driver, fn_src: str, *args):
+    """Invoke an async JS function expression `async (arg) => { ... }` via execute_async_script."""
+    script = (
+        "const __done = arguments[arguments.length - 1];"
+        "const __args = Array.prototype.slice.call(arguments, 0, -1);"
+        f"Promise.resolve(({fn_src}).apply(null, __args))"
+        ".then(__done)"
+        ".catch(err => __done({error: String(err)}));"
+    )
+    return driver.execute_async_script(script, *args)
+
+
+def _wait_ready(driver, timeout_s: float = 20.0):
+    """Wait until document.readyState is interactive or complete."""
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        try:
+            state = driver.execute_script("return document.readyState")
+            if state in ("interactive", "complete"):
+                return
+        except Exception:
+            pass
+        time.sleep(0.2)
+
+
+def detect_google_block(driver, response=None) -> str | None:
     """
     Returns a reason string if the current Google page is a Forbidden / error /
     insecure-connection page served via a bad proxy, otherwise None.
     """
-    url = (page.url or "").lower()
+    try:
+        url = (driver.current_url or "").lower()
+    except Exception:
+        url = ""
     if url.startswith("chrome-error://"):
         return "browser error page (site can't be reached)"
     if response is not None:
@@ -126,25 +157,25 @@ def detect_google_block(page, response=None) -> str | None:
             return f"HTTP {status} from Google/proxy"
     parsed = urlparse(url)
     if parsed.scheme == "http":
-        return f"insecure (http://, 'Not secure') connection: {page.url}"
+        return f"insecure (http://, 'Not secure') connection: {url}"
     if parsed.hostname and not re.search(r"(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$", parsed.hostname):
         return f"proxy redirected to non-Google host: {parsed.hostname}"
 
     # Only inspect page text when there is no real results container,
     # so words like "forbidden" in normal search snippets don't trigger it.
     try:
-        if page.locator("#search, #rso, #center_col").count() > 0:
+        if driver.find_elements(By.CSS_SELECTOR, "#search, #rso, #center_col"):
             return None
     except Exception:
         pass
     if "/sorry/" in url:
         return None  # CAPTCHA page - handled separately
     try:
-        title = (page.title() or "").lower()
+        title = (driver.title or "").lower()
     except Exception:
         title = ""
     try:
-        body = page.locator("body").inner_text(timeout=1500)[:3000].lower()
+        body = (driver.execute_script("return document.body ? document.body.innerText : ''") or "")[:3000].lower()
     except Exception:
         body = ""
     for marker in BLOCK_TEXT_MARKERS:
@@ -167,6 +198,105 @@ PIXEL_MODELS = [
     "Pixel 9",
     "Pixel 9 Pro",
 ]
+
+PIXEL_DEVICES = {
+    "Pixel 7": (412, 915, 2.625, "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"),
+    "Pixel 8": (412, 915, 2.625, "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"),
+    "Pixel 7 Pro": (412, 892, 3.5, "Mozilla/5.0 (Linux; Android 13; Pixel 7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"),
+    "Pixel 8 Pro": (448, 998, 3.0, "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"),
+    "Pixel 6": (412, 915, 2.625, "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36"),
+    "Pixel 6 Pro": (412, 892, 3.5, "Mozilla/5.0 (Linux; Android 13; Pixel 6 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36"),
+    "Pixel 5": (393, 851, 2.75, "Mozilla/5.0 (Linux; Android 12; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"),
+    "Pixel 4a (5G)": (393, 851, 2.75, "Mozilla/5.0 (Linux; Android 12; Pixel 4a (5G)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"),
+    "Pixel 9": (412, 915, 2.625, "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"),
+    "Pixel 9 Pro": (427, 952, 3.0, "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"),
+}
+
+
+def create_chrome_driver(
+    model_name: str = "Pixel 7",
+    proxy: str | None = None,
+    geo_kwargs: dict | None = None,
+    headless: bool = False,
+    win_rect: tuple[int, int, int, int] | None = None,
+    page_load_timeout: int = 35,
+) -> webdriver.Chrome:
+    """Create a configured Selenium Chrome WebDriver with Pixel emulation, proxy, geo, and stealth."""
+    w, h, pr, ua = PIXEL_DEVICES.get(model_name, PIXEL_DEVICES["Pixel 7"])
+    opts = ChromeOptions()
+    if headless:
+        opts.add_argument("--headless=new")
+    if proxy:
+        opts.add_argument(f"--proxy-server={proxy}")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_argument("--ignore-certificate-errors")
+    opts.add_argument("--ignore-ssl-errors")
+    opts.add_argument("--no-first-run")
+    opts.add_argument("--no-default-browser-check")
+    opts.add_argument("--disable-popup-blocking")
+    if win_rect:
+        wx, wy, ww, wh = win_rect
+        opts.add_argument(f"--window-size={ww},{wh}")
+        opts.add_argument(f"--window-position={wx},{wy}")
+    else:
+        opts.add_argument("--window-size=430,940")
+
+    geo_kwargs = geo_kwargs or {}
+    locale = geo_kwargs.get("locale") or "en-US"
+    opts.add_argument(f"--lang={locale}")
+    opts.accept_insecure_certs = True
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+    opts.add_experimental_option("mobileEmulation", {
+        "deviceMetrics": {"width": w, "height": h, "pixelRatio": pr},
+        "userAgent": ua,
+    })
+
+    driver = webdriver.Chrome(options=opts)
+    driver.set_page_load_timeout(page_load_timeout)
+    driver.set_script_timeout(30)
+
+    if win_rect and not headless:
+        try:
+            wx, wy, ww, wh = win_rect
+            driver.set_window_rect(x=wx, y=wy, width=ww, height=wh)
+        except Exception:
+            pass
+
+    try:
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"},
+        )
+    except Exception:
+        pass
+
+    tz = geo_kwargs.get("timezone_id")
+    if tz:
+        try:
+            driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId": tz})
+        except Exception:
+            pass
+
+    geo = geo_kwargs.get("geolocation")
+    if geo and "latitude" in geo and "longitude" in geo:
+        try:
+            driver.execute_cdp_cmd(
+                "Emulation.setGeolocationOverride",
+                {
+                    "latitude": float(geo["latitude"]),
+                    "longitude": float(geo["longitude"]),
+                    "accuracy": 100,
+                },
+            )
+            driver.execute_cdp_cmd(
+                "Browser.grantPermissions",
+                {"permissions": ["geolocation"]},
+            )
+        except Exception:
+            pass
+
+    return driver
 
 
 def get_window_layout(worker_idx: int, total_workers: int = 5) -> tuple[int, int, int, int]:
@@ -197,7 +327,7 @@ def is_allowed_site(url: str, allowed_hosts: list[str] | None = None) -> bool:
 
 
 def handle_captcha_if_present(
-    page,
+    driver,
     say_fn,
     max_wait: int = 120,
     stop_event: threading.Event | None = None,
@@ -210,13 +340,13 @@ def handle_captcha_if_present(
     """
     captcha_present = False
     try:
-        url_lower = (page.url or "").lower()
+        url_lower = (driver.current_url or "").lower()
         if "/sorry/" in url_lower:
             captcha_present = True
-        elif page.locator("form#captcha-form, iframe[src*='recaptcha'], div.g-recaptcha, #recaptcha").count() > 0:
+        elif driver.find_elements(By.CSS_SELECTOR, "form#captcha-form, iframe[src*='recaptcha'], div.g-recaptcha, #recaptcha"):
             captcha_present = True
         else:
-            body_sample = page.locator("body").inner_text(timeout=800).lower()
+            body_sample = (driver.execute_script("return document.body ? document.body.innerText : ''") or "").lower()
             if "unusual traffic" in body_sample or "not a robot" in body_sample or "recaptcha" in body_sample:
                 captcha_present = True
     except Exception:
@@ -230,7 +360,7 @@ def handle_captcha_if_present(
         say_fn("👉 Please solve the puzzle / checkbox in the open Chromium window.")
         say_fn(f"The system is paused and waiting up to {max_wait}s for you to complete it...")
         try:
-            page.bring_to_front()
+            driver.switch_to.window(driver.current_window_handle)
         except Exception:
             pass
 
@@ -240,14 +370,13 @@ def handle_captcha_if_present(
             if stop_event is not None and stop_event.is_set():
                 raise AuditStopped()
             try:
-                page.wait_for_selector("#search, div#rso, div#search", timeout=1000)
-                say_fn("✅ CAPTCHA solved by user! Resuming automated search and navigation...")
-                page.wait_for_timeout(2000)
-                return True
-            except PlaywrightTimeoutError:
-                continue
+                if driver.find_elements(By.CSS_SELECTOR, "#search, div#rso, div#search"):
+                    say_fn("✅ CAPTCHA solved by user! Resuming automated search and navigation...")
+                    time.sleep(2.0)
+                    return True
             except Exception:
                 break
+            time.sleep(1.0)
         say_fn("Timed out waiting for CAPTCHA resolution.")
         return False
 
@@ -271,34 +400,22 @@ MAX_REDIRECT_HOPS = 10
 
 class SiteGuard:
     """
-    Keeps a browser context on Google + the exact target website, nothing else.
+    Keeps a Selenium WebDriver session on Google + the exact target website, nothing else.
 
-    Layer 1 - every top-level navigation (same tab, new tab, popup, window.open,
-              JS/meta redirect) is checked BEFORE it loads; other websites are aborted.
-    Layer 2 - Google redirect links (/url?q=...) are decoded and Google ad clicks
-              (/aclk, /pagead) are refused.
-    Layer 3 - before any page on the target site loads, its redirect chain is
-              probed (through the same proxy, redirects not followed); if any hop
-              leaves the target the navigation is aborted, so a server-side
-              301/302 to another website never loads.
-    Layer 4 - watchdog: any tab that still ends up on another website is flagged
-              (ensure_on_target() brings it back) and stray tabs are closed.
-    Service workers must be blocked on the context (service_workers="block"),
-    otherwise their requests would bypass these checks.
+    Layer 1 - Pre-click destination verification: Google redirect links (/url?q=...)
+              are decoded and Google ad clicks (/aclk, /pagead) are refused.
+    Layer 2 - Watchdog: any tab that ends up on another website or opens a blank
+              popup is closed, and if the active tab leaves the target site,
+              ensure_on_target() navigates it back to fallback_url.
     """
 
-    def __init__(self, context, allowed_hosts: list[str], say_fn=None):
-        self.context = context
+    def __init__(self, driver, allowed_hosts: list[str], say_fn=None):
+        self.driver = driver
         self.allowed = [_clean_host(h) for h in allowed_hosts]
         self.say = say_fn or (lambda _m: None)
         self.blocked: list[str] = []
         self.offsite_seen: list[str] = []
-        context.route("**/*", self._handle)
-        context.on("page", self._watch_page)
-        for existing in list(context.pages):
-            self._watch_page(existing)
 
-    # ---------------------------------------------------------------- helpers
     def url_ok(self, url: str) -> bool:
         """Allowed top-level URL: exact target host or Google. Non-web URLs (about:, data:, chrome-error:) are inert."""
         parsed = urlparse(url or "")
@@ -310,153 +427,64 @@ class SiteGuard:
     def is_target(self, url: str) -> bool:
         return is_allowed_site(url, self.allowed)
 
-    def _block(self, route, url: str, why: str):
-        """
-        Cancel the navigation. A "204 No Content" answer makes the browser stay on the
-        page it is already showing (no error page, no load of the other website).
-        A popup/new tab that was only opened for the blocked site is closed.
-        """
-        host = _clean_host(urlparse(url).hostname or "") or url[:80]
-        self.blocked.append(url)
-        self.say(f"    🚫 Blocked {why}: {host}")
+    def close_offsite_tabs(self, keep_handle: str | None = None) -> None:
         try:
-            route.fulfill(status=204, body="")
+            handles = list(self.driver.window_handles)
+            current = keep_handle or self.driver.current_window_handle
         except Exception:
-            try:
-                route.abort("blockedbyclient")
-            except Exception:
-                pass
-        self.close_blank_popups()
-
-    def close_blank_popups(self) -> None:
-        """Close popups/new tabs that never got a page (their navigation was blocked)."""
-        for pg in list(self.context.pages):
-            try:
-                if pg.opener() is not None and (pg.url or "about:blank") in ("about:blank", ""):
-                    pg.close()
-            except Exception:
-                pass
-
-    # ------------------------------------------------------------ route layer
-    def _handle(self, route, request):
-        try:
-            is_nav = request.is_navigation_request()
-        except Exception:
-            is_nav = False
-        try:
-            main_nav = is_nav and request.frame.parent_frame is None
-        except Exception:
-            # A popup's first navigation is issued before its frame exists, so
-            # request.frame raises: treat it as a top-level navigation.
-            main_nav = is_nav
-        if not main_nav:
-            route.fallback()
             return
-
-        url = request.url
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
-            route.fallback()
-            return
-        host = _clean_host(parsed.hostname or "")
-
-        if is_google_internal_host(host):
-            path = parsed.path or "/"
-            if path.startswith(_GOOGLE_AD_PATHS):
-                self._block(route, url, "Google ad click")
-                return
-            if path in _GOOGLE_REDIRECT_PATHS:
-                dest = resolve_click_destination(url)
-                if not dest or dest == url or not self.is_target(dest):
-                    self._block(route, dest or url, "Google redirect to non-target website")
-                    return
-            route.fallback()
-            return
-
-        if host not in self.allowed:
-            self._block(route, url, "navigation to non-target website")
-            return
-
-        # Target-site navigation: probe the redirect chain first (same proxy, same
-        # cookies/headers, redirects NOT followed). If any hop leaves the target the
-        # navigation is aborted. The page itself is still loaded by the real browser.
-        if request.method == "GET":
-            off = self._redirect_leaves_target(route, url)
-            if off:
-                self._block(route, off, f"redirect from {host} to non-target website")
-                return
-        route.fallback()
-
-    def _redirect_leaves_target(self, route, url: str) -> str | None:
-        """Walk the redirect chain without following it. Returns the off-site URL, or None."""
-        hop_url = url
-        for hop in range(MAX_REDIRECT_HOPS):
-            try:
-                if hop == 0:
-                    resp = route.fetch(max_redirects=0, timeout=20000)
-                else:
-                    resp = route.fetch(url=hop_url, max_redirects=0, timeout=20000)
-            except Exception:
-                return None  # probe failed (proxy hiccup): browser loads it; watchdog still applies
-            loc = resp.headers.get("location")
-            try:
-                resp.dispose()
-            except Exception:
-                pass
-            if not (300 <= resp.status < 400 and loc):
-                return None
-            hop_url = urljoin(hop_url, loc)
-            if not self.is_target(hop_url):
-                return hop_url
-        return None
-
-    # --------------------------------------------------------- watchdog layer
-    def _watch_page(self, pg):
-        def on_nav(frame):
-            try:
-                if frame is not pg.main_frame:
-                    return
-                if not self.url_ok(frame.url):
-                    self.offsite_seen.append(frame.url)
-                    self.say(f"    🚫 Tab reached non-target website {frame.url} — it will be closed/returned")
-            except Exception:
-                pass
-        pg.on("framenavigated", on_nav)
-
-    def close_offsite_tabs(self, keep=None) -> None:
-        self.close_blank_popups()
-        for pg in list(self.context.pages):
-            if pg is keep:
+        for h in handles:
+            if h == current:
                 continue
-            if not self.url_ok(pg.url or ""):
-                try:
-                    pg.close()
-                except Exception:
-                    pass
-
-    def ensure_on_target(self, page, fallback_url: str) -> bool:
-        """Close stray tabs; if `page` is not on the target, send it back. Returns True if it had to correct."""
-        self.close_offsite_tabs(keep=page)
-        if self.is_target(page.url or ""):
-            return False
-        self.say(f"    ↩️ Not on the target ({page.url}) — returning to {fallback_url}")
+            try:
+                self.driver.switch_to.window(h)
+                u = self.driver.current_url or ""
+                if u in ("about:blank", "") or not self.url_ok(u):
+                    if u.startswith("http"):
+                        self.offsite_seen.append(u)
+                    self.driver.close()
+            except Exception:
+                pass
         try:
-            page.goto(fallback_url, wait_until="domcontentloaded", timeout=30000)
+            if current in self.driver.window_handles:
+                self.driver.switch_to.window(current)
+            elif self.driver.window_handles:
+                self.driver.switch_to.window(self.driver.window_handles[0])
+        except Exception:
+            pass
+
+    def ensure_on_target(self, driver, fallback_url: str) -> bool:
+        """Close stray tabs; if `driver` is not on the target, send it back. Returns True if it had to correct."""
+        try:
+            current_handle = driver.current_window_handle
+        except Exception:
+            current_handle = None
+        self.close_offsite_tabs(keep_handle=current_handle)
+        try:
+            cur_url = driver.current_url or ""
+        except Exception:
+            cur_url = ""
+        if self.is_target(cur_url):
+            return False
+        self.say(f"    ↩️ Not on the target ({cur_url}) — returning to {fallback_url}")
+        try:
+            driver.get(fallback_url)
+            _wait_ready(driver, 15.0)
         except Exception:
             pass
         return True
 
 
-def install_navigation_guard(context, allowed_hosts: list[str], say_fn=None) -> SiteGuard:
-    """Attach a SiteGuard to a browser context (see SiteGuard)."""
-    return SiteGuard(context, allowed_hosts, say_fn)
+def install_navigation_guard(driver, allowed_hosts: list[str], say_fn=None) -> SiteGuard:
+    """Attach a SiteGuard to a Selenium WebDriver (see SiteGuard)."""
+    return SiteGuard(driver, allowed_hosts, say_fn)
 
 
 # In-memory snapshot of the WHOLE window (nothing is written to disk).
 # Finds the targeted website anywhere in the results using every signal Google uses:
 #   only links whose real destination (href, Google /url?q= / url= / adurl= decoded)
 #   is EXACTLY the target host. Keyword / brand-name text matches are never clicked.
-# The chosen element is tagged data-ca-target="1" so Playwright can scroll to and click it.
+# The chosen element is tagged data-ca-target="1" so Selenium can scroll to and click it.
 _SNAPSHOT_JS = r"""(arg) => {
     let excluded = [];
     let targets = ['corporateactions.in', 'www.corporateactions.in'];
@@ -494,8 +522,9 @@ _SNAPSHOT_JS = r"""(arg) => {
         let u;
         try { u = new URL(raw, location.href); } catch (e) { return ''; }
         if (!/^https?:$/.test(u.protocol)) return '';
-        if (/(^|\.)(googleadservices|doubleclick|googlesyndication)\./i.test(u.hostname)) return '';
-        if (isGoogle(u.hostname.toLowerCase())) {
+        const h = u.hostname.toLowerCase();
+        if (/(^|\.)(googleadservices|doubleclick|googlesyndication|googleusercontent)\./i.test(h)) return '';
+        if (isGoogle(h)) {
             if (/^\/(aclk|pagead\/|adservice)/.test(u.pathname)) return '';  // ads are never clicked
             for (const k of ['url', 'q', 'u', 'target']) {
                 const v = u.searchParams.get(k);
@@ -538,8 +567,9 @@ _SNAPSHOT_JS = r"""(arg) => {
     let visibleLinks = 0;
 
     // Only elements whose REAL destination (href, or Google's /url?q= redirect
-    // target) is the exact target host are candidates. Text/keyword/brand-name
-    // matches are never clicked, so other websites cannot be opened by mistake.
+    // target) has a host that EXACTLY matches TARGETS are candidates.
+    // Websites that merely contain the keyword in their title/path/snippet are
+    // skipped so we scroll ahead without ever clicking a wrong domain.
     const clickables = document.querySelectorAll('a[href], [data-href], [data-url], [role="link"]');
     for (const el of clickables) {
         if (!rendered(el)) continue;
@@ -547,11 +577,15 @@ _SNAPSHOT_JS = r"""(arg) => {
         const view = inView(el);
         if (view) visibleLinks++;
         const dest = destOf(el);
-        if (!dest || !isTarget(hostOf(dest)) || (excluded && excluded.includes(dest))) continue;
-        cands.push({ el, dest, view, title: !!el.querySelector('h3, [role="heading"]'), method: 'link' });
+        if (!dest) continue;
+        const destHost = hostOf(dest);
+        if (!isTarget(destHost) || (excluded && excluded.includes(dest))) continue;
+        const inResults = !!el.closest('#rso, #search, #center_col');
+        const hasTitle = !!el.querySelector('h3, [role="heading"]');
+        cands.push({ el, dest, view, inResults, title: hasTitle, method: 'link' });
     }
 
-    cands.sort((a, b) => (b.view - a.view) || (b.title - a.title));
+    cands.sort((a, b) => (b.inResults - a.inResults) || (b.title - a.title) || (b.view - a.view));
     const hit = cands[0] || null;
     if (hit) hit.el.setAttribute('data-ca-target', '1');
 
@@ -579,48 +613,187 @@ _SNAPSHOT_JS = r"""(arg) => {
 }"""
 
 
-def _dismiss_consent(page):
+def _dismiss_consent(driver):
     try:
-        btn = page.locator(
-            "button#L2AGLb, button:has-text('Accept all'), button:has-text('I agree')"
-        ).first
-        if btn.count() > 0 and btn.is_visible():
-            btn.click()
-            page.wait_for_timeout(600)
+        btns = driver.find_elements(By.CSS_SELECTOR, "button#L2AGLb")
+        if not btns:
+            for b in driver.find_elements(By.TAG_NAME, "button"):
+                txt = (b.text or "").strip().lower()
+                if txt in ("accept all", "i agree"):
+                    btns = [b]
+                    break
+        if btns and btns[0].is_displayed():
+            btns[0].click()
+            time.sleep(0.6)
     except Exception:
         pass
 
 
-def wait_for_results_loaded(page, timeout_ms: int = 20000) -> bool:
+def human_type_google_search(
+    driver,
+    geo: dict,
+    keyword: str,
+    say_fn=None,
+    stop_event: threading.Event | None = None,
+    headless: bool = False,
+) -> None:
+    """
+    Open the Google homepage and type the keyword character-by-character into the
+    search input field so Google treats it as natural human input (reducing CAPTCHAs).
+    """
+    say = say_fn or (lambda _m: None)
+    host = (geo or {}).get("google_host") or "www.google.com"
+    gl = (geo or {}).get("gl") or ""
+    home_url = f"https://{host}/?hl=en" + (f"&gl={gl}" if gl else "")
+
+    def check_stop():
+        if stop_event is not None and stop_event.is_set():
+            raise AuditStopped()
+
+    check_stop()
+    try:
+        driver.get(home_url)
+        _wait_ready(driver, 25.0)
+    except SeleniumTimeoutError as nav_err:
+        raise ProxyBlocked(f"Google homepage did not load via this proxy (timeout): {str(nav_err)[:120]}")
+    except SeleniumError as nav_err:
+        raise ProxyBlocked(f"Google homepage navigation error: {str(nav_err)[:160]}")
+
+    check_stop()
+    _dismiss_consent(driver)
+    reason = detect_google_block(driver)
+    if reason:
+        raise ProxyBlocked(reason)
+    if not handle_captcha_if_present(driver, say, max_wait=120, stop_event=stop_event, headless=headless):
+        raise ProxyBlocked("CAPTCHA was not solved in time")
+
+    search_box = None
+    try:
+        search_box = WebDriverWait(driver, 12).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "textarea[name='q'], input[name='q']"))
+        )
+    except Exception:
+        pass
+
+    if search_box is None:
+        # Fallback if homepage search box is unavailable
+        search_url = build_search_url(geo, keyword, 0)
+        driver.get(search_url)
+        _wait_ready(driver, 25.0)
+    else:
+        try:
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", search_box)
+        except Exception:
+            pass
+        search_box.click()
+        time.sleep(random.uniform(0.25, 0.5))
+        try:
+            search_box.clear()
+        except Exception:
+            pass
+
+        for ch in keyword:
+            check_stop()
+            search_box.send_keys(ch)
+            if ch == " ":
+                time.sleep(random.uniform(0.14, 0.26))
+            else:
+                time.sleep(random.uniform(0.05, 0.13))
+
+        time.sleep(random.uniform(0.3, 0.6))
+        search_box.send_keys(Keys.RETURN)
+
+        # Wait for Google to navigate to the search results page
+        end = time.monotonic() + 15.0
+        while time.monotonic() < end:
+            check_stop()
+            try:
+                if "/search" in (driver.current_url or "").lower() or driver.find_elements(By.CSS_SELECTOR, "#search, #rso"):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        _wait_ready(driver, 25.0)
+
+    check_stop()
+    _dismiss_consent(driver)
+    reason = detect_google_block(driver)
+    if reason:
+        raise ProxyBlocked(reason)
+    if not handle_captcha_if_present(driver, say, max_wait=120, stop_event=stop_event, headless=headless):
+        raise ProxyBlocked("CAPTCHA was not solved in time")
+
+
+def advance_to_next_google_page(
+    driver,
+    geo: dict,
+    keyword: str,
+    next_page_num: int,
+    say_fn=None,
+    stop_event: threading.Event | None = None,
+    headless: bool = False,
+) -> None:
+    """Click Google's 'Next' button when available, falling back to the page URL."""
+    say = say_fn or (lambda _m: None)
+    clicked_next = False
+    for sel in ("a#pnnext", "a[aria-label='Next page']", "a[aria-label*='Next']"):
+        try:
+            els = driver.find_elements(By.CSS_SELECTOR, sel)
+            if els and els[0].is_displayed():
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", els[0])
+                time.sleep(random.uniform(0.4, 0.8))
+                els[0].click()
+                clicked_next = True
+                break
+        except Exception:
+            continue
+
+    if not clicked_next:
+        next_url = build_search_url(geo, keyword, (next_page_num - 1) * 10)
+        try:
+            driver.get(next_url)
+        except SeleniumTimeoutError as nav_err:
+            raise ProxyBlocked(f"Google page {next_page_num} timed out: {str(nav_err)[:120]}")
+        except SeleniumError as nav_err:
+            raise ProxyBlocked(f"Google page {next_page_num} error: {str(nav_err)[:160]}")
+
+    _wait_ready(driver, 25.0)
+    if stop_event is not None and stop_event.is_set():
+        raise AuditStopped()
+    _dismiss_consent(driver)
+    reason = detect_google_block(driver)
+    if reason:
+        raise ProxyBlocked(reason)
+    if not handle_captcha_if_present(driver, say, max_wait=120, stop_event=stop_event, headless=headless):
+        raise ProxyBlocked("CAPTCHA was not solved in time")
+
+
+def wait_for_results_loaded(driver, timeout_ms: int = 20000) -> bool:
     """Wait until the Google results page is fully loaded and its DOM has stopped changing."""
-    try:
-        page.wait_for_load_state("load", timeout=timeout_ms)
-    except Exception:
-        pass
+    timeout_s = max(1.0, timeout_ms / 1000.0)
+    _wait_ready(driver, timeout_s)
     has_results = True
     try:
-        page.wait_for_selector("#search, #rso, #center_col, #main", state="attached", timeout=timeout_ms)
+        WebDriverWait(driver, timeout_s).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "#search, #rso, #center_col, #main"))
+        )
     except Exception:
         has_results = False
-    try:
-        page.wait_for_load_state("networkidle", timeout=8000)
-    except Exception:
-        pass
     # Settle: link count stable across two checks
     last = -1
     for _ in range(12):
         try:
-            n = page.evaluate("() => document.querySelectorAll('a[href]').length")
+            n = driver.execute_script("return document.querySelectorAll('a[href]').length")
         except Exception:
             break
         if n == last and n > 0:
             break
         last = n
-        page.wait_for_timeout(400)
+        time.sleep(0.4)
     return has_results
 
 
-def _snapshot(page, excluded_list, target_info: dict | None = None):
+def _snapshot(driver, excluded_list, target_info: dict | None = None):
     t_info = target_info or normalize_target(BASE_URL)
     payload = {
         "excluded": list(excluded_list or []),
@@ -631,11 +804,11 @@ def _snapshot(page, excluded_list, target_info: dict | None = None):
     }
     for _ in range(4):
         try:
-            snap = page.evaluate(_SNAPSHOT_JS, payload)
+            snap = _eval_js(driver, _SNAPSHOT_JS, payload)
             snap["error"] = False
             return snap
         except Exception:
-            page.wait_for_timeout(500)  # DOM was mid-navigation/re-render; retry
+            time.sleep(0.5)  # DOM was mid-navigation/re-render; retry
     # Could not read the page: say so, so the scan retries instead of
     # treating it as "end of results" and skipping the rest of the page.
     return {"found": False, "dest": "", "inView": False, "method": "", "candidates": 0,
@@ -679,7 +852,7 @@ _WAIT_FOR_MORE_JS = r"""async (ms) => {
 
 
 def scan_results_for_target(
-    page,
+    driver,
     say_fn,
     label: str,
     excluded: set | None = None,
@@ -700,8 +873,8 @@ def scan_results_for_target(
     t_info = target_info or normalize_target(BASE_URL)
     t_name = t_info.get("root", "target website")
     try:
-        page.evaluate("() => window.scrollTo(0, 0)")
-        page.wait_for_timeout(300)
+        driver.execute_script("window.scrollTo(0, 0)")
+        time.sleep(0.3)
     except Exception:
         pass
 
@@ -709,14 +882,14 @@ def scan_results_for_target(
     snap = None
     errors = 0
     for snap_no in range(1, max_snapshots + 1):
-        snap = _snapshot(page, excluded_list, target_info=t_info)
+        snap = _snapshot(driver, excluded_list, target_info=t_info)
         when = "after load, before scrolling" if snap_no == 1 else f"after scroll #{snap_no - 1}"
         if snap.get("error"):
             errors += 1
             say_fn(f"{label} 📸 Snapshot #{snap_no} ({when}) could not read the page — retrying")
             if errors >= 3:
                 break
-            page.wait_for_timeout(800)
+            time.sleep(0.8)
             continue
         errors = 0
         if snap["found"]:
@@ -730,10 +903,12 @@ def scan_results_for_target(
         if snap["atBottom"]:
             # Give continuous-scroll results time to be appended, then check again
             try:
-                grew = page.evaluate(_WAIT_FOR_MORE_JS, 2500)
+                grew = _eval_async_js(driver, _WAIT_FOR_MORE_JS, 2500)
+                if isinstance(grew, dict) and grew.get("error"):
+                    grew = False
             except Exception:
                 grew = False
-            snap = _snapshot(page, excluded_list, target_info=t_info)
+            snap = _snapshot(driver, excluded_list, target_info=t_info)
             if snap["found"]:
                 say_fn(f"{label} 📸 Snapshot #{snap_no + 1} (bottom, after lazy load): TARGET FOUND via "
                        f"{snap['method']} → {snap['dest']}")
@@ -742,10 +917,13 @@ def scan_results_for_target(
                 break
 
         try:
-            moved = page.evaluate(_SCROLL_AND_SETTLE_JS, 0.75)
+            moved = _eval_async_js(driver, _SCROLL_AND_SETTLE_JS, 0.75)
+            if not isinstance(moved, dict) or "before" not in moved:
+                time.sleep(0.6)
+                continue
             before, after = moved["before"], moved["after"]
         except Exception:
-            page.wait_for_timeout(600)
+            time.sleep(0.6)
             continue
         if after <= before:
             stalled += 1
@@ -781,11 +959,11 @@ def resolve_click_destination(raw: str, base: str = "") -> str:
     return u.geturl()
 
 
-def open_marked_target(page, context, dest: str | None = None, referer: str | None = None,
+def open_marked_target(driver, dest: str | None = None, referer: str | None = None,
                        say_fn=None, wait_s: float = 15.0, target_info: dict | None = None):
     """
-    Scroll to and click the element tagged by the last snapshot. Returns the page
-    showing the target website (same tab or new tab), or None.
+    Scroll to and click the element tagged by the last snapshot. Returns the
+    window handle showing the target website (same tab or new tab), or None.
 
     Strict: the element is re-checked right before the click, and it is clicked
     ONLY if its real destination is the exact target host. Any tab that ends up
@@ -796,62 +974,86 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
     say = say_fn or (lambda _m: None)
     t_info = target_info or normalize_target(dest or BASE_URL)
     allowed = t_info.get("allowed_hosts", ALLOWED_HOSTS)
-    el = page.locator("[data-ca-target='1']").first
-    pages_before = list(context.pages)
+    orig_handle = driver.current_window_handle
+    handles_before = set(driver.window_handles)
 
+    els = driver.find_elements(By.CSS_SELECTOR, "[data-ca-target='1']")
     # Google may re-render the results between the snapshot and the click, which
     # drops the marker. Re-scan instead of giving up on a result that is there.
-    try:
-        if el.count() == 0:
-            again = _snapshot(page, [], target_info=t_info)
+    if not els:
+        try:
+            again = _snapshot(driver, [], target_info=t_info)
             if again.get("found"):
                 say(f"    results re-rendered — target re-located: {again['dest']}")
                 dest = again["dest"]
-                el = page.locator("[data-ca-target='1']").first
-    except Exception:
-        pass
+                els = driver.find_elements(By.CSS_SELECTOR, "[data-ca-target='1']")
+        except Exception:
+            pass
+
+    if not els:
+        return None
+    el = els[0]
 
     if not dest or not is_allowed_site(dest, allowed):
         say(f"    🚫 Not clicking: {dest or 'link'} is not {t_info.get('root')}")
         return None
     try:
-        raw = el.evaluate("(e) => e.getAttribute('href') || e.getAttribute('data-href') || e.getAttribute('data-url') || ''")
+        raw = driver.execute_script(
+            "return arguments[0].getAttribute('href') || arguments[0].getAttribute('data-href') || arguments[0].getAttribute('data-url') || '';",
+            el,
+        )
     except Exception:
         raw = ""
-    real_dest = resolve_click_destination(raw, page.url or "")
+    try:
+        cur_u = driver.current_url or ""
+    except Exception:
+        cur_u = ""
+    real_dest = resolve_click_destination(raw, cur_u)
     if not is_allowed_site(real_dest, allowed):
         say(f"    🚫 Not clicking: marked result really points to {real_dest or 'an unknown page'}, "
             f"not {t_info.get('root')}")
         return None
 
     def close_offsite_tabs():
-        for p in list(context.pages):
-            if p is page or p in pages_before:
+        for h in list(driver.window_handles):
+            if h == orig_handle or h in handles_before:
                 continue
-            u = p.url or ""
-            if u.startswith("http") and not is_allowed_site(u, allowed):
-                try:
-                    p.close()
-                except Exception:
-                    pass
+            try:
+                driver.switch_to.window(h)
+                u = driver.current_url or ""
+                if u.startswith("http") and not is_allowed_site(u, allowed):
+                    driver.close()
+            except Exception:
+                pass
+        try:
+            if orig_handle in driver.window_handles:
+                driver.switch_to.window(orig_handle)
+        except Exception:
+            pass
 
     def reached():
         close_offsite_tabs()
-        for p in context.pages:
-            if p not in pages_before and is_allowed_site(p.url or "", allowed):
-                p.bring_to_front()
-                return p
-        if is_allowed_site(page.url or "", allowed):
-            return page
+        for h in list(driver.window_handles):
+            if h not in handles_before:
+                try:
+                    driver.switch_to.window(h)
+                    if is_allowed_site(driver.current_url or "", allowed):
+                        return h
+                except Exception:
+                    pass
+        try:
+            if orig_handle in driver.window_handles:
+                driver.switch_to.window(orig_handle)
+                if is_allowed_site(driver.current_url or "", allowed):
+                    return orig_handle
+        except Exception:
+            pass
         return None
 
     def wait_reach(seconds: float):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
-            try:
-                page.wait_for_timeout(400)
-            except Exception:
-                time.sleep(0.4)
+            time.sleep(0.4)
             r = reached()
             if r:
                 return r
@@ -859,15 +1061,16 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
 
     # 1) Real click on the verified result
     try:
-        el.scroll_into_view_if_needed(timeout=4000)
-        page.evaluate("() => { const e = document.querySelector('[data-ca-target=\"1\"]');"
-                      " if (e) e.scrollIntoView({block: 'center', behavior: 'smooth'}); }")
-        page.wait_for_timeout(700)
-        el.click(timeout=8000)
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});",
+            el,
+        )
+        time.sleep(0.7)
+        el.click()
     except Exception:
         say("    click was intercepted — retrying with a DOM click")
         try:
-            el.evaluate("(e) => e.click()")
+            driver.execute_script("arguments[0].click();", el)
         except Exception:
             pass
     r = wait_reach(wait_s)
@@ -875,22 +1078,34 @@ def open_marked_target(page, context, dest: str | None = None, referer: str | No
         return r
 
     # 2) DOM click (if we are still on the results page)
-    if is_google_internal_host(urlparse(page.url or "").hostname or ""):
+    try:
+        cur_host = urlparse(driver.current_url or "").hostname or ""
+    except Exception:
+        cur_host = ""
+    if is_google_internal_host(cur_host):
         try:
-            el.evaluate("(e) => e.click()")
-            r = wait_reach(8)
-            if r:
-                return r
+            el2 = driver.find_elements(By.CSS_SELECTOR, "[data-ca-target='1']")
+            if el2:
+                driver.execute_script("arguments[0].click();", el2[0])
+                r = wait_reach(8)
+                if r:
+                    return r
         except Exception:
             pass
 
     # Close any stray tabs the clicks opened
-    for p in context.pages:
-        if p not in pages_before:
+    for h in list(driver.window_handles):
+        if h not in handles_before:
             try:
-                p.close()
+                driver.switch_to.window(h)
+                driver.close()
             except Exception:
                 pass
+    try:
+        if orig_handle in driver.window_handles:
+            driver.switch_to.window(orig_handle)
+    except Exception:
+        pass
 
     # No direct opening of the target: report the failed click so the caller
     # searches again and reaches the site only through a real Google click.
@@ -941,7 +1156,6 @@ def _execute_worker_task(
     task_idx: int,
     total_tasks: int,
     current_task: dict,
-    playwright,
     proxy_manager,
     search_first: bool,
     search_depth: int,
@@ -966,15 +1180,15 @@ def _execute_worker_task(
         if stop_event.is_set():
             raise AuditStopped()
 
-    def nap(page_obj, ms: int):
-        """wait_for_timeout in small slices so the Stop button reacts quickly."""
+    def nap(ms: int):
+        """Sleep in small slices so the Stop button reacts quickly."""
         end = time.monotonic() + ms / 1000.0
         while True:
             check_stop()
             left = end - time.monotonic()
             if left <= 0:
                 return
-            page_obj.wait_for_timeout(int(min(left, 0.25) * 1000))
+            time.sleep(min(left, 0.25))
 
     requested_url = current_task["url"].split("#")[0]
     target_kw = current_task["keyword"]
@@ -1010,10 +1224,8 @@ def _execute_worker_task(
         proxy_loc = geo["location_label"]
         ip_kind = "Indian" if proxy_mode == MODE_LOCAL else "International"
 
-        browser = None
-        context = None
+        driver = None
         started = time.monotonic()
-        page = None
 
         try:
             say(
@@ -1021,70 +1233,59 @@ def _execute_worker_task(
                 f"via {ip_kind} IP {proxy_ip} ({proxy_loc})"
             )
 
-            mobile_device = playwright.devices.get(model_name, playwright.devices["Pixel 7"])
-
-            browser = playwright.chromium.launch(
+            driver = create_chrome_driver(
+                model_name=model_name,
+                proxy=proxy,
+                geo_kwargs=context_geo_kwargs(geo),
                 headless=headless,
-                proxy={"server": proxy},
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    f"--window-size={win_w},{win_h}",
-                    f"--window-position={win_x},{win_y}",
-                    "--ignore-certificate-errors",
-                    "--ignore-ssl-errors",
-                ],
-                ignore_default_args=["--enable-automation"],
+                win_rect=(win_x, win_y, win_w, win_h),
+                page_load_timeout=35,
             )
-            context = browser.new_context(
-                **mobile_device,
-                ignore_https_errors=True,
-                service_workers="block",  # SW requests would bypass the site guard
-                **context_geo_kwargs(geo),
-            )
-            context.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            """)
-            # Only Google + the exact target website may ever be opened in this window
-            guard = install_navigation_guard(context, allowed, lambda m: say(f"[Win #{worker_id + 1}]{m}"))
-            page = context.new_page()
-            page.set_default_navigation_timeout(35000)
-            page.set_default_timeout(8000)
+            # Only Google + the exact target website may ever remain open in this window
+            guard = install_navigation_guard(driver, allowed, lambda m: say(f"[Win #{worker_id + 1}]{m}"))
 
             def google_goto(url: str):
                 """Open a Google URL; raise ProxyBlocked on Forbidden / error / not-secure pages."""
                 check_stop()
                 try:
-                    resp = page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                except PlaywrightTimeoutError as nav_err:
+                    driver.get(url)
+                    _wait_ready(driver, 25.0)
+                except SeleniumTimeoutError as nav_err:
                     raise ProxyBlocked(f"Google did not load via this proxy (timeout): {str(nav_err)[:120]}")
-                except PlaywrightError as nav_err:
+                except SeleniumError as nav_err:
                     raise ProxyBlocked(f"Google navigation error: {str(nav_err)[:160]}")
                 check_stop()
-                _dismiss_consent(page)
-                reason = detect_google_block(page, resp)
+                _dismiss_consent(driver)
+                reason = detect_google_block(driver)
                 if reason:
                     raise ProxyBlocked(reason)
                 if not handle_captcha_if_present(
-                    page, say, max_wait=120, stop_event=stop_event, headless=headless
+                    driver, say, max_wait=120, stop_event=stop_event, headless=headless
                 ):
                     raise ProxyBlocked("CAPTCHA was not solved in time")
-                return resp
 
             found_site = False
             found_on = ""
             if search_first and target_kw:
                 try:
-                    say(f"[Win #{worker_id + 1}] Searching Google ({geo['google_host']}, gl={geo['gl']}) for: '{target_kw}'")
+                    say(f"[Win #{worker_id + 1}] Typing '{target_kw}' letter-by-letter on Google ({geo['google_host']}, gl={geo['gl']})...")
                     for search_page_num in range(1, search_depth + 1):
                         check_stop()
                         label = f"[Win #{worker_id + 1}] [Google p{search_page_num}]"
-                        search_url = build_search_url(geo, target_kw, (search_page_num - 1) * 10)
-                        google_goto(search_url)
+                        if search_page_num == 1:
+                            human_type_google_search(
+                                driver, geo, target_kw, say_fn=say, stop_event=stop_event, headless=headless
+                            )
+                        else:
+                            advance_to_next_google_page(
+                                driver, geo, target_kw, search_page_num, say_fn=say, stop_event=stop_event, headless=headless
+                            )
+                        search_url = driver.current_url or build_search_url(geo, target_kw, (search_page_num - 1) * 10)
 
                         say(f"{label} Waiting for results to fully load...")
-                        if not wait_for_results_loaded(page):
+                        if not wait_for_results_loaded(driver):
                             check_stop()
-                            reason = detect_google_block(page)
+                            reason = detect_google_block(driver)
                             if reason:
                                 raise ProxyBlocked(reason)
                             say(f"{label} No results container found (blocked or empty). Trying next page.")
@@ -1094,22 +1295,27 @@ def _execute_worker_task(
                         click_fails: dict[str, int] = {}
                         for _click_try in range(4):
                             check_stop()
-                            hit = scan_results_for_target(page, say, label, excluded, target_info=t_info)
+                            hit = scan_results_for_target(driver, say, label, excluded, target_info=t_info)
                             if not hit:
                                 break
                             dest, snap_no = hit
                             say(f"{label} 🎯 Clicking {dest} (seen in snapshot #{snap_no})...")
-                            landing = open_marked_target(page, context, dest=dest, referer=search_url, say_fn=say, target_info=t_info)
-                            if landing is not None:
-                                if landing is not page:
+                            orig_handle = driver.current_window_handle
+                            landing_handle = open_marked_target(driver, dest=dest, referer=search_url, say_fn=say, target_info=t_info)
+                            if landing_handle is not None:
+                                if landing_handle != orig_handle:
                                     try:
-                                        page.close()  # keep only the target window open
+                                        driver.switch_to.window(orig_handle)
+                                        driver.close()
                                     except Exception:
                                         pass
-                                page = landing
+                                    try:
+                                        driver.switch_to.window(landing_handle)
+                                    except Exception:
+                                        pass
                                 found_site = True
                                 found_on = f"Google p{search_page_num} · snapshot #{snap_no}"
-                                say(f"[Win #{worker_id + 1}] ✅ Target opened: {page.url}")
+                                say(f"[Win #{worker_id + 1}] ✅ Target opened: {driver.current_url}")
                                 break
                             click_fails[dest] = click_fails.get(dest, 0) + 1
                             if click_fails[dest] >= CLICK_TRIES_PER_RESULT:
@@ -1120,7 +1326,7 @@ def _execute_worker_task(
                                 say(f"{label} ⚠️ Click on {dest} did not reach the target. Re-loading results "
                                     f"and clicking it again...")
                             google_goto(search_url)
-                            wait_for_results_loaded(page)
+                            wait_for_results_loaded(driver)
 
                         if found_site:
                             break
@@ -1140,37 +1346,30 @@ def _execute_worker_task(
             if not found_site:
                 # Only reached when organic discovery is off (direct-visit mode).
                 say(f"[Win #{worker_id + 1}] Opening target site {requested_url} directly via proxy {proxy}...")
-                response = page.goto(requested_url, wait_until="domcontentloaded", timeout=40000)
-            else:
-                response = None
+                driver.get(requested_url)
 
             say(f"[Win #{worker_id + 1}] Waiting for the target page to fully load...")
-            try:
-                page.wait_for_load_state("load", timeout=30000)
-            except Exception:
-                pass
-            try:
-                page.wait_for_load_state("networkidle", timeout=10000)
-            except Exception:
-                pass
-            page.wait_for_timeout(1500)
+            _wait_ready(driver, 30.0)
+            nap(1500)
 
-            final_url = page.url
+            final_url = driver.current_url
             if not is_allowed_site(final_url, allowed):
                 raise RuntimeError(f"Domain mismatch / external redirect detected: {final_url}")
 
-            title = page.title()
-            status = 200 if found_site else (response.status if response else "loaded")
+            title = driver.title
+            status = 200 if found_site else "loaded"
 
-            links = page.locator("a[href]").evaluate_all("(els) => els.map(a => a.href).filter(Boolean)")
+            links = driver.execute_script(
+                "return Array.from(document.querySelectorAll('a[href]')).map(a => a.href).filter(Boolean);"
+            ) or []
             same_site_links = [h for h in links if is_allowed_site(h, allowed)]
-            button_count = page.locator("button, input[type=button], input[type=submit]").count()
-            form_count = page.locator("form").count()
+            button_count = len(driver.find_elements(By.CSS_SELECTOR, "button, input[type=button], input[type=submit]"))
+            form_count = len(driver.find_elements(By.CSS_SELECTOR, "form"))
 
             matched_kws = []
             if keywords:
                 try:
-                    body_text = page.locator("body").inner_text(timeout=3000).lower()
+                    body_text = (driver.execute_script("return document.body ? document.body.innerText : ''") or "").lower()
                     matched_kws = [kw for kw in keywords if kw.strip() and kw.strip().lower() in body_text]
                 except Exception:
                     pass
@@ -1227,8 +1426,8 @@ def _execute_worker_task(
             while time.monotonic() < wander_deadline:
                 check_stop()
                 try:
-                    page_height = page.locator("body").evaluate(
-                        "(el) => Math.max(el.scrollHeight, document.documentElement.scrollHeight, 1000)"
+                    page_height = driver.execute_script(
+                        "return Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.scrollHeight, 1000);"
                     )
                 except Exception:
                     page_height = 2000
@@ -1242,16 +1441,16 @@ def _execute_worker_task(
                         break
                     step = random.randint(140, 280) * direction
                     current_y = max(0, min(current_y + step, page_height))
-                    page.evaluate("(y) => window.scrollTo({top: y, behavior: 'smooth'})", current_y)
+                    driver.execute_script("window.scrollTo({top: arguments[0], behavior: 'smooth'});", current_y)
                     pause = random.uniform(1.5, 3.0)
-                    nap(page, int(pause * 1000))
+                    nap(int(pause * 1000))
                     # Watchdog: a page script/timer must never move us to another website
-                    if guard.ensure_on_target(page, last_good_url):
+                    if guard.ensure_on_target(driver, last_good_url):
                         break
 
                     if current_y >= page_height - 300:
                         direction = -1
-                        nap(page, 1000)
+                        nap(1000)
                     elif current_y <= 120:
                         direction = 1
 
@@ -1259,9 +1458,10 @@ def _execute_worker_task(
                     break
 
                 try:
-                    links = page.locator("a[href]").all()
+                    links_els = driver.find_elements(By.CSS_SELECTOR, "a[href]")
                     candidates = []
-                    for a in links:
+                    cur_page_url = driver.current_url or t_info["base_url"]
+                    for a in links_els:
                         try:
                             raw_href = (a.get_attribute("href") or "").strip()
                             if not raw_href or raw_href.startswith("javascript:") or raw_href.startswith("mailto:") or raw_href.startswith("tel:"):
@@ -1271,15 +1471,15 @@ def _execute_worker_task(
                             if a.get_attribute("download") is not None:
                                 continue
                             if raw_href.startswith("#") and len(raw_href) > 2:
-                                section_key = f"{page.url.split('#')[0]}{raw_href}"
+                                section_key = f"{cur_page_url.split('#')[0]}{raw_href}"
                                 if section_key not in visited_wander_urls:
                                     candidates.append((a, section_key, True))
                                 continue
 
-                            full_cand = urljoin(page.url or t_info["base_url"], raw_href)
-                            if target_attr := (a.get_attribute("target") or "").strip().lower():
-                                if target_attr not in ("_self", "_top", "_parent"):
-                                    continue  # avoid opening extra tabs
+                            full_cand = urljoin(cur_page_url, raw_href)
+                            target_attr = (a.get_attribute("target") or "").strip().lower()
+                            if target_attr and target_attr not in ("_self", "_top", "_parent"):
+                                continue  # avoid opening extra tabs
 
                             clean_cand = full_cand.split("#")[0].rstrip("/")
                             if is_allowed_site(clean_cand, allowed) and clean_cand not in visited_wander_urls:
@@ -1291,34 +1491,31 @@ def _execute_worker_task(
                         target_anchor, target_next_url, is_section = random.choice(candidates[:15])
                         say(f"[Win #{worker_id + 1}] Wandering to next section: {target_next_url}...")
                         try:
-                            target_anchor.scroll_into_view_if_needed()
-                            page.wait_for_timeout(500)
-                            # No force-click: Playwright verifies the link itself receives the
-                            # click (not an overlay/ad/banner sitting on top of it)
-                            target_anchor.click(timeout=5000)
+                            driver.execute_script(
+                                "arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});",
+                                target_anchor,
+                            )
+                            time.sleep(0.5)
+                            target_anchor.click()
                         except Exception:
                             try:
-                                # DOM click goes to the verified anchor itself, never to an overlay
-                                target_anchor.evaluate("(el) => el.click()")
+                                driver.execute_script("arguments[0].click();", target_anchor)
                             except Exception:
                                 pass
 
-                        nap(page, 1500)
+                        nap(1500)
                         if not is_section:
-                            try:
-                                page.wait_for_load_state("domcontentloaded", timeout=15000)
-                            except Exception:
-                                pass
+                            _wait_ready(driver, 15.0)
                         # Close stray tabs; return if this tab is not on the target
-                        if not guard.ensure_on_target(page, last_good_url):
-                            last_good_url = page.url
+                        if not guard.ensure_on_target(driver, last_good_url):
+                            last_good_url = driver.current_url
                         visited_wander_urls.append(target_next_url)
-                        nap(page, random.randint(1500, 2500))
+                        nap(random.randint(1500, 2500))
                 except AuditStopped:
                     raise
                 except Exception as w_err:
                     say(f"[Win #{worker_id + 1}] Wander notice: {w_err}")
-                    nap(page, 1500)
+                    nap(1500)
 
             add_row(
                 search_keyword=target_kw,
@@ -1378,7 +1575,7 @@ def _execute_worker_task(
             say(f"[Win #{worker_id + 1}] ⛔ Google blocked / not secure via {proxy_ip} ({exc}). "
                 f"Closing window and retrying '{target_kw}' with another proxy "
                 f"(attempt {attempt}/{MAX_PROXY_ATTEMPTS + MAX_SEARCH_ROUNDS})...")
-        except PlaywrightTimeoutError as exc:
+        except SeleniumTimeoutError as exc:
             last_error = f"Browser/navigation timeout: {str(exc)[:160]}"
             say(f"[Win #{worker_id + 1}] Proxy attempt failed: {last_error}")
         except Exception as exc:
@@ -1399,13 +1596,8 @@ def _execute_worker_task(
             if hasattr(proxy_manager, "release_proxy"):
                 proxy_manager.release_proxy(proxy)
             try:
-                if context:
-                    context.close()
-            except Exception:
-                pass
-            try:
-                if browser:
-                    browser.close()
+                if driver:
+                    driver.quit()
             except Exception:
                 pass
 
@@ -1420,31 +1612,17 @@ def _execute_worker_task(
 
 
 def ensure_chromium_available(say_fn=None) -> bool:
-    """Ensure Chromium browser binary is present. If missing on client's machine, install it automatically."""
+    """Verify Selenium Chrome WebDriver / Chrome browser is available (managed by Selenium Manager)."""
     try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            exec_path = p.chromium.executable_path
-            if os.path.exists(exec_path):
-                return True
-    except Exception:
-        pass
-
-    try:
-        if say_fn:
-            say_fn("⚙️ First-time setup: Installing required Chromium browser component...")
-        from playwright._impl._driver import compute_driver_executable
-        node, cli = compute_driver_executable()
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        env = os.environ.copy()
-        subprocess.run([node, cli, "install", "chromium"], check=True, creationflags=flags, env=env)
-        if say_fn:
-            say_fn("✅ Chromium browser installed successfully!")
-        return True
+        from selenium.webdriver.common.selenium_manager import SeleniumManager
+        opts = ChromeOptions()
+        res = SeleniumManager().binary_paths(["--browser", "chrome"])
+        if res and res.get("driver_path") and os.path.exists(res["driver_path"]):
+            return True
     except Exception as e:
         if say_fn:
-            say_fn(f"⚠️ Notice on browser check: {e}")
-        return False
+            say_fn(f"⚙️ Selenium Manager will resolve Chrome/ChromeDriver automatically on first launch ({e})")
+    return True
 
 
 def run_site_audit(
@@ -1578,46 +1756,44 @@ def run_site_audit(
     threading.Thread(target=watch_user_stop, daemon=True, name="AuditStopWatcher").start()
 
     def worker_thread(wid: int):
-        with sync_playwright() as playwright:
-            while not stop_event.is_set():
-                try:
-                    t_idx, current_task = task_queue.get_nowait()
-                except queue.Empty:
+        while not stop_event.is_set():
+            try:
+                t_idx, current_task = task_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            with counter_lock:
+                if completed_counter[0] >= max_pages:
+                    task_queue.task_done()
                     break
 
+            success = _execute_worker_task(
+                worker_id=wid,
+                task_idx=t_idx,
+                total_tasks=len(tasks),
+                current_task=current_task,
+                proxy_manager=proxy_manager,
+                search_first=search_first,
+                search_depth=search_depth,
+                seconds_per_page=seconds_per_page,
+                keywords=keywords,
+                confirm_page=confirm_page,
+                confirm_lock=confirm_lock,
+                say=say,
+                add_row=add_row,
+                concurrent_workers=concurrent_workers,
+                stop_event=stop_event,
+                topups=topups,
+                headless=headless,
+                target_info=target_info,
+            )
+
+            task_queue.task_done()
+            if success:
                 with counter_lock:
+                    completed_counter[0] += 1
                     if completed_counter[0] >= max_pages:
-                        task_queue.task_done()
-                        break
-
-                success = _execute_worker_task(
-                    worker_id=wid,
-                    task_idx=t_idx,
-                    total_tasks=len(tasks),
-                    current_task=current_task,
-                    playwright=playwright,
-                    proxy_manager=proxy_manager,
-                    search_first=search_first,
-                    search_depth=search_depth,
-                    seconds_per_page=seconds_per_page,
-                    keywords=keywords,
-                    confirm_page=confirm_page,
-                    confirm_lock=confirm_lock,
-                    say=say,
-                    add_row=add_row,
-                    concurrent_workers=concurrent_workers,
-                    stop_event=stop_event,
-                    topups=topups,
-                    headless=headless,
-                    target_info=target_info,
-                )
-
-                task_queue.task_done()
-                if success:
-                    with counter_lock:
-                        completed_counter[0] += 1
-                        if completed_counter[0] >= max_pages:
-                            stop_event.set()
+                        stop_event.set()
 
     threads = []
     for wid in range(concurrent_workers):

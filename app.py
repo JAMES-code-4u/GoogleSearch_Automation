@@ -44,18 +44,6 @@ def save_settings(updates: dict):
     except Exception:
         pass
 
-# Ensure Playwright browser path is persistent and does NOT point to temporary _MEIPASS
-if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-    for name in ("ms-playwright", "browsers"):
-        cand = USER_DIR / name
-        if cand.exists():
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(cand)
-            break
-    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(local_app, "ms-playwright")
-
 
 def resource_path(relative_path: str | Path) -> Path:
     """Resolve file path for normal and PyInstaller frozen runtime."""
@@ -131,10 +119,8 @@ def _enable_dpi_awareness():
 class App(tk.Tk):
     def __init__(self):
         _enable_dpi_awareness()
-        super().__init__()
-        self.title("GoogleSearch Automation")
-
-        # Set Windows AppUserModelID so taskbar groups & displays application icon
+        # Set Windows AppUserModelID BEFORE creating the Tk window so the taskbar
+        # uses our custom icon instead of grouping under python.exe
         try:
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
@@ -143,11 +129,28 @@ class App(tk.Tk):
         except Exception:
             pass
 
-        # Set window icon
+        super().__init__()
+        self.title("GoogleSearch Automation")
+
+        # Set both small (title bar) and large (taskbar) icons
+        self._taskbar_icons = []
         ico = resource_path("logo.ico")
         if ico.exists():
             try:
-                self.iconbitmap(str(ico))
+                self.wm_iconbitmap(default=str(ico))
+            except Exception:
+                pass
+        logo_png = resource_path("assets/logo.png")
+        icon_src = logo_png if logo_png.exists() else ico
+        if icon_src.exists():
+            try:
+                from PIL import Image, ImageTk
+                base_img = Image.open(icon_src)
+                for sz in (64, 32, 16):
+                    self._taskbar_icons.append(
+                        ImageTk.PhotoImage(base_img.resize((sz, sz), Image.Resampling.LANCZOS))
+                    )
+                self.iconphoto(True, *self._taskbar_icons)
             except Exception:
                 pass
 

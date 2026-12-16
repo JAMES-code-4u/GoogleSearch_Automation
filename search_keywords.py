@@ -1,8 +1,8 @@
 """
-Automated Keyword Search & Rank Inspector for CorporateActions.ai
+Automated Keyword Search & Rank Inspector for GoogleSearch Automation
 
 Features:
-1. Searches keywords on Google sequentially using visible Playwright Chromium.
+1. Searches keywords on Google sequentially using Selenium Chrome WebDriver.
 2. Tracks the position/rank of the target website (exact domain only) on each search page.
 3. Clicks the search result ONLY if it links to the exact target domain; any other
    website is never clicked or opened, even if it matches the keyword.
@@ -11,18 +11,21 @@ Features:
 from __future__ import annotations
 
 import csv
-import json
 import random
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote_plus, urlparse, parse_qs, unquote
-
-from playwright.sync_api import sync_playwright
+from urllib.parse import urlparse
 
 from proxy_manager import MODE_LOCAL, MODE_INTERNATIONAL, build_search_url, context_geo_kwargs, search_profile
 from site_audit import (
     CLICK_TRIES_PER_RESULT,
+    _dismiss_consent,
+    _wait_ready,
+    advance_to_next_google_page,
+    create_chrome_driver,
+    handle_captcha_if_present,
+    human_type_google_search,
     install_navigation_guard,
     is_allowed_site,
     normalize_target,
@@ -32,45 +35,6 @@ from site_audit import (
 )
 
 REPORTS_DIR = Path("reports")
-
-
-def handle_captcha_if_present(page, max_wait: int = 120) -> bool:
-    """Detects if Google presents a CAPTCHA and pauses so the user can solve it."""
-    captcha_present = False
-    try:
-        url_lower = (page.url or "").lower()
-        if "/sorry/" in url_lower:
-            captcha_present = True
-        elif page.locator("form#captcha-form, iframe[src*='recaptcha'], div.g-recaptcha, #recaptcha").count() > 0:
-            captcha_present = True
-        else:
-            body_sample = page.locator("body").inner_text(timeout=800).lower()
-            if "unusual traffic" in body_sample or "not a robot" in body_sample:
-                captcha_present = True
-    except Exception:
-        pass
-
-    if captcha_present:
-        print("\n" + "=" * 60)
-        print("⚠️ [CAPTCHA / 'NOT A ROBOT' DETECTED] Google presented a verification challenge!")
-        print("👉 Please solve the puzzle / checkbox in the open Chromium window.")
-        print(f"The system is paused and waiting up to {max_wait}s for you to complete it...")
-        print("=" * 60 + "\n")
-        try:
-            page.bring_to_front()
-        except Exception:
-            pass
-
-        try:
-            page.wait_for_selector("#search, div#rso, div#search", timeout=max_wait * 1000)
-            print("✅ CAPTCHA solved by user! Resuming search automation...\n")
-            page.wait_for_timeout(2000)
-            return True
-        except Exception:
-            print("Timed out waiting for CAPTCHA resolution. Moving to next page/task...")
-            return False
-
-    return True
 
 
 def run_google_keyword_search(
@@ -90,179 +54,141 @@ def run_google_keyword_search(
 
     results = []
 
-    with sync_playwright() as p:
-        mobile_device = p.devices["Pixel 7"]
-        launch_kwargs = {
-            "headless": not visible,
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--window-size=430,940",
-                "--ignore-certificate-errors",
-                "--ignore-ssl-errors",
-            ],
-            "ignore_default_args": ["--enable-automation"],
-        }
-        # If a global fallback proxy was passed without proxy_manager
-        if proxy and not proxy_manager:
-            launch_kwargs["proxy"] = {"server": proxy}
+    for kw_idx, kw in enumerate(keywords, 1):
+        kw = kw.strip()
+        if not kw:
+            continue
 
-        browser = p.chromium.launch(**launch_kwargs)
-
-        for kw_idx, kw in enumerate(keywords, 1):
-            kw = kw.strip()
-            if not kw:
-                continue
-
-            kw_proxy = proxy
-            kw_detail = {}
-            if proxy_manager and hasattr(proxy_manager, "acquire_fresh_proxy"):
-                # A different, never-used IP for every search
+        kw_proxy = proxy
+        kw_detail = {}
+        if proxy_manager and hasattr(proxy_manager, "acquire_fresh_proxy"):
+            # A different, never-used IP for every search
+            p_tuple = proxy_manager.acquire_fresh_proxy()
+            if not p_tuple:
+                proxy_manager.refresh(target_valid=5, merge=True)
                 p_tuple = proxy_manager.acquire_fresh_proxy()
-                if not p_tuple:
-                    proxy_manager.refresh(target_valid=5, merge=True)
-                    p_tuple = proxy_manager.acquire_fresh_proxy()
-                if not p_tuple:
-                    print(f"  ⚠️ No unused proxy IP left — skipping '{kw}' instead of re-using an IP.")
-                    continue
+            if not p_tuple:
+                print(f"  ⚠️ No unused proxy IP left — skipping '{kw}' instead of re-using an IP.")
+                continue
+            kw_proxy, kw_detail = p_tuple
+            proxy_manager.release_proxy(kw_proxy)  # IP stays marked as used for this run
+        elif proxy_manager and hasattr(proxy_manager, "acquire_keyword_proxy"):
+            p_tuple = proxy_manager.acquire_keyword_proxy(kw)
+            if p_tuple:
                 kw_proxy, kw_detail = p_tuple
-                proxy_manager.release_proxy(kw_proxy)  # IP stays marked as used for this run
-            elif proxy_manager and hasattr(proxy_manager, "acquire_keyword_proxy"):
-                p_tuple = proxy_manager.acquire_keyword_proxy(kw)
-                if p_tuple:
-                    kw_proxy, kw_detail = p_tuple
-                else:
-                    kw_proxy = proxy_manager.get_proxy()
-                    kw_detail = proxy_manager.get_proxy_info(kw_proxy) if hasattr(proxy_manager, "get_proxy_info") else {}
+            else:
+                kw_proxy = proxy_manager.get_proxy()
+                kw_detail = proxy_manager.get_proxy_info(kw_proxy) if hasattr(proxy_manager, "get_proxy_info") else {}
 
-            proxy_mode = getattr(proxy_manager, "mode", MODE_LOCAL)
-            geo = search_profile(kw_detail, proxy_mode)
-            proxy_ip = kw_detail.get("ip") or (urlparse(kw_proxy).hostname if kw_proxy else "Direct")
-            proxy_loc = geo["location_label"]
-            ip_kind = "Indian" if proxy_mode == MODE_LOCAL else "International"
+        proxy_mode = getattr(proxy_manager, "mode", MODE_LOCAL)
+        geo = search_profile(kw_detail, proxy_mode)
+        proxy_ip = kw_detail.get("ip") or (urlparse(kw_proxy).hostname if kw_proxy else "Direct")
+        proxy_loc = geo["location_label"]
+        ip_kind = "Indian" if proxy_mode == MODE_LOCAL else "International"
 
-            context_kwargs = {
-                **mobile_device,
-                **context_geo_kwargs(geo),
-                "ignore_https_errors": True,
-                "service_workers": "block",  # SW requests would bypass the site guard
-            }
-            if kw_proxy:
-                context_kwargs["proxy"] = {"server": kw_proxy}
+        driver = None
+        try:
+            driver = create_chrome_driver(
+                model_name="Pixel 7",
+                proxy=kw_proxy,
+                geo_kwargs=context_geo_kwargs(geo),
+                headless=not visible,
+                page_load_timeout=35,
+            )
+            guard = install_navigation_guard(driver, t_info["allowed_hosts"], print)
 
-            context = browser.new_context(**context_kwargs)
-            context.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            """)
-            guard = install_navigation_guard(context, t_info["allowed_hosts"], print)
-            page = context.new_page()
-            page.set_default_navigation_timeout(35000)
+            print(f"\n[{kw_idx}/{len(keywords)}] Typing '{kw}' letter-by-letter on Google via {ip_kind} IP: {proxy_ip} ({proxy_loc}) on {geo['google_host']} (gl={geo['gl']})...")
+            human_type_google_search(driver, geo, kw, say_fn=print, headless=not visible)
 
-            try:
-                print(f"\n[{kw_idx}/{len(keywords)}] Searching Google for: '{kw}' via {ip_kind} IP: {proxy_ip} ({proxy_loc}) on {geo['google_host']} (gl={geo['gl']})...")
-                search_url = build_search_url(geo, kw)
-                page.goto(search_url, wait_until="domcontentloaded")
-                page.wait_for_timeout(1000)
+            found_page = None
+            found_url = None
 
-                # Check if Google presented a CAPTCHA and wait for human to solve it
-                handle_captcha_if_present(page, max_wait=120)
+            # Scan up to max_pages_per_kw sequentially (never skipping)
+            for page_num in range(1, max_pages_per_kw + 1):
+                print(f"  Scanning Google page {page_num} of {max_pages_per_kw}...")
+                current_search_page_url = driver.current_url or build_search_url(geo, kw, (page_num - 1) * 10)
 
-                # Auto-dismiss cookie consent banner if shown
-                try:
-                    for sel in ["button#L2AGLb", "button:has-text('Accept all')", "button:has-text('I agree')"]:
-                        btn = page.locator(sel)
-                        if btn.count() > 0 and btn.first.is_visible():
-                            btn.first.click()
-                            page.wait_for_timeout(1000)
-                            break
-                except Exception:
-                    pass
-
-                found_rank = None
-                found_page = None
-                found_url = None
-
-                # Scan up to max_pages_per_kw sequentially (never skipping)
-                for page_num in range(1, max_pages_per_kw + 1):
-                    print(f"  Scanning Google page {page_num} of {max_pages_per_kw}...")
-                    current_search_page_url = build_search_url(geo, kw, (page_num - 1) * 10)
-
-                    found_on_this_page = False
-                    label = f"  [p{page_num}]"
-                    wait_for_results_loaded(page)
-                    excluded: set[str] = set()
-                    click_fails: dict[str, int] = {}
-                    for _attempt in range(4):
-                        hit = scan_results_for_target(page, print, label, excluded, target_info=t_info)
-                        if not hit:
-                            break
-                        dest, snap_no = hit
-                        found_page = page_num
-                        found_url = dest
-                        if not click_result:
-                            found_on_this_page = True
-                            break
-                        print(f"{label} Clicking {dest} (snapshot #{snap_no})...")
-                        landing = open_marked_target(page, context, dest=dest, referer=current_search_page_url, say_fn=print, target_info=t_info)
-                        if landing is None:
-                            click_fails[dest] = click_fails.get(dest, 0) + 1
-                            if click_fails[dest] >= CLICK_TRIES_PER_RESULT:
-                                excluded.add(dest)
-                            print(f"{label} Click did not reach the target (try {click_fails[dest]}). Re-loading results...")
-                            page.goto(current_search_page_url, wait_until="domcontentloaded", timeout=25000)
-                            wait_for_results_loaded(page)
-                            continue
+                found_on_this_page = False
+                label = f"  [p{page_num}]"
+                wait_for_results_loaded(driver)
+                excluded: set[str] = set()
+                click_fails: dict[str, int] = {}
+                for _attempt in range(4):
+                    hit = scan_results_for_target(driver, print, label, excluded, target_info=t_info)
+                    if not hit:
+                        break
+                    dest, snap_no = hit
+                    found_page = page_num
+                    found_url = dest
+                    if not click_result:
                         found_on_this_page = True
+                        break
+                    print(f"{label} Clicking {dest} (snapshot #{snap_no})...")
+                    orig_handle = driver.current_window_handle
+                    landing_handle = open_marked_target(driver, dest=dest, referer=current_search_page_url, say_fn=print, target_info=t_info)
+                    if landing_handle is None:
+                        click_fails[dest] = click_fails.get(dest, 0) + 1
+                        if click_fails[dest] >= CLICK_TRIES_PER_RESULT:
+                            excluded.add(dest)
+                        print(f"{label} Click did not reach the target (try {click_fails[dest]}). Re-loading results...")
+                        driver.get(current_search_page_url)
+                        wait_for_results_loaded(driver)
+                        continue
+                    if landing_handle != orig_handle:
                         try:
-                            landing.wait_for_load_state("load", timeout=30000)
+                            driver.switch_to.window(orig_handle)
+                            driver.close()
                         except Exception:
                             pass
-                        if not is_allowed_site(landing.url or "", t_info["allowed_hosts"]):
-                            print(f"{label} 🚫 Landed on {landing.url}, not the target. Ignoring this result.")
-                            excluded.add(dest)
-                            page.goto(current_search_page_url, wait_until="domcontentloaded", timeout=25000)
-                            wait_for_results_loaded(page)
-                            continue
-                        print(f"  --> Verified target reached: {landing.url}. Wandering for {dwell_seconds}s...")
-                        deadline = time.monotonic() + dwell_seconds
-                        good_url = landing.url
-                        while time.monotonic() < deadline:
-                            landing.evaluate("window.scrollBy({top: 300, behavior: 'smooth'})")
-                            landing.wait_for_timeout(int(random.uniform(1.2, 2.5) * 1000))
-                            guard.ensure_on_target(landing, good_url)
-                        print("  --> Wander complete. Closing window.")
-                        break
+                        try:
+                            driver.switch_to.window(landing_handle)
+                        except Exception:
+                            pass
+                    found_on_this_page = True
+                    _wait_ready(driver, 30.0)
+                    cur_u = driver.current_url or ""
+                    if not is_allowed_site(cur_u, t_info["allowed_hosts"]):
+                        print(f"{label} 🚫 Landed on {cur_u}, not the target. Ignoring this result.")
+                        excluded.add(dest)
+                        driver.get(current_search_page_url)
+                        wait_for_results_loaded(driver)
+                        continue
+                    print(f"  --> Verified target reached: {cur_u}. Wandering for {dwell_seconds}s...")
+                    deadline = time.monotonic() + dwell_seconds
+                    good_url = cur_u
+                    while time.monotonic() < deadline:
+                        driver.execute_script("window.scrollBy({top: 300, behavior: 'smooth'});")
+                        time.sleep(random.uniform(1.2, 2.5))
+                        guard.ensure_on_target(driver, good_url)
+                    print("  --> Wander complete. Closing window.")
+                    break
 
-                    if found_on_this_page:
-                        break
+                if found_on_this_page:
+                    break
 
-                    # Instantly switch to next Google page
-                    if page_num < max_pages_per_kw:
-                        start_offset = page_num * 10
-                        next_search_url = build_search_url(geo, kw, start_offset)
-                        print(f"  Advancing to Google results Page {page_num + 1} (start={start_offset})...")
-                        page.goto(next_search_url, wait_until="domcontentloaded", timeout=25000)
-                        page.wait_for_timeout(400)
-                        handle_captcha_if_present(page, max_wait=120)
+                # Advance to next Google page
+                if page_num < max_pages_per_kw:
+                    print(f"  Advancing to Google results Page {page_num + 1}...")
+                    advance_to_next_google_page(driver, geo, kw, page_num + 1, say_fn=print, headless=not visible)
 
-                results.append({
-                    "keyword": kw,
-                    "found": bool(found_page),
-                    "google_page": found_page or "Not found",
-                    "target_url": found_url or "",
-                    "proxy_ip": proxy_ip,
-                    "proxy_location": proxy_loc,
-                    "ip_mode": proxy_mode if proxy_manager else "direct",
-                    "timestamp": datetime.now().isoformat(),
-                })
-            finally:
-                if proxy_manager and kw_proxy:
-                    proxy_manager.release_proxy(kw_proxy)
-                try:
-                    context.close()
-                except Exception:
-                    pass
-
-        browser.close()
+            results.append({
+                "keyword": kw,
+                "found": bool(found_page),
+                "google_page": found_page or "Not found",
+                "target_url": found_url or "",
+                "proxy_ip": proxy_ip,
+                "proxy_location": proxy_loc,
+                "ip_mode": proxy_mode if proxy_manager else "direct",
+                "timestamp": datetime.now().isoformat(),
+            })
+        finally:
+            if proxy_manager and kw_proxy:
+                proxy_manager.release_proxy(kw_proxy)
+            try:
+                if driver:
+                    driver.quit()
+            except Exception:
+                pass
 
     # Save CSV
     with report_file.open("w", newline="", encoding="utf-8-sig") as f:

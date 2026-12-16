@@ -19,7 +19,7 @@ hiddenimports = [
     'search_keywords',
 ]
 
-for pkg in ['playwright', 'customtkinter', 'PIL']:
+for pkg in ['selenium', 'customtkinter', 'PIL']:
     try:
         tmp_ret = collect_all(pkg)
         datas += tmp_ret[0]

@@ -7,7 +7,7 @@ Free-only proxy pool utility with two geo modes.
 Scrapes public proxy lists, validates connectivity rapidly using lightweight IP
 services (ip-api.com, ipify), filters by the selected mode, and supplies proxies
 (plus a matching browser "search profile": locale, timezone, geolocation and the
-Google host) to the Playwright runners.
+Google host) to the Selenium WebDriver runners.
 
 Multi-computer runs: give each computer a slot ("computer N of M"). Every IP is
 owned by exactly one slot (stable hash of the IP), so computers running at the
@@ -234,7 +234,7 @@ def build_search_url(profile: dict, keyword: str, start: int = 0) -> str:
 
 
 def context_geo_kwargs(profile: dict) -> dict:
-    """Playwright new_context() kwargs derived from a search profile."""
+    """Browser locale/timezone/geolocation kwargs derived from a search profile."""
     kwargs = {
         "locale": profile.get("locale") or "en-US",
         "timezone_id": profile.get("timezone_id") or "UTC",
