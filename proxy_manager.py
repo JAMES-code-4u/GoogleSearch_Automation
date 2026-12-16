@@ -626,6 +626,30 @@ class FreeProxyManager:
             self._in_use_proxies.discard(proxy)
             self._in_use_ips.discard(_ip_of(proxy, self._proxy_details.get(proxy)))
 
+    def mark_blocked(self, proxy: str):
+        """Evict a burned/CAPTCHA proxy from the active pool so it is not reused."""
+        if not proxy:
+            return
+        with self._lock:
+            self._in_use_proxies.discard(proxy)
+            ip = _ip_of(proxy, self._proxy_details.get(proxy))
+            self._in_use_ips.discard(ip)
+            self._pool = [p for p in self._pool if p != proxy]
+            self._run_used_proxies.add(proxy)
+            if ip:
+                self._run_used_ips.add(ip)
+
+    def recycle_used_ips(self) -> int:
+        """
+        Clear the used-IP history (keeping currently in-use IPs locked) so healthy
+        pooled IPs can be reused for new cycles when fresh sources are exhausted.
+        Returns the number of recycled proxies now available.
+        """
+        with self._lock:
+            self._run_used_ips.clear()
+            self._run_used_proxies.clear()
+            return len(self._pool)
+
     def acquire_keyword_proxy(self, keyword: str, timeout: float = 15.0) -> Optional[tuple[str, dict]]:
         """
         Assigns and locks a unique proxy IP (from the current mode's pool) dedicated

@@ -33,7 +33,7 @@ BASE_URL = "https://corporateactions.in/"
 ALLOWED_HOSTS = ["corporateactions.in", "www.corporateactions.in"]
 ALLOWED_HOST = "corporateactions.in"
 MAX_PAGE_SECONDS = 300
-MAX_PROXY_ATTEMPTS = 10
+MAX_PROXY_ATTEMPTS = 25
 # How many times a keyword's search restarts from Google page 1 (fresh browser,
 # new IP) when the target is not found. The target is never opened directly.
 MAX_SEARCH_ROUNDS = 3
@@ -104,6 +104,9 @@ BLOCK_TEXT_MARKERS = (
     "the requested url was rejected", "this site can\u2019t be reached", "this site can't be reached",
     "your connection is not private", "connection is not secure", "not secure",
     "err_", "proxy error", "bad gateway", "service unavailable", "gateway timeout",
+    "sign in to confirm", "sign in to verify", "verify that you are human",
+    "verify you are human", "confirm you're not a robot", "confirm you are not a robot",
+    "unusual traffic",
 )
 
 
@@ -334,50 +337,44 @@ def handle_captcha_if_present(
     headless: bool = False,
 ) -> bool:
     """
-    Detects if Google presents a CAPTCHA / bot challenge, alerts the user,
-    and pauses for human resolution when Chromium is visible. Headless runs
-    cannot accept human input, so they skip the blocked proxy.
+    Detects if Google presents a CAPTCHA / 'sign in to verify you are human' challenge.
+    Immediately returns False so the caller closes this window and retries the same
+    keyword with a different IP.
     """
     captcha_present = False
+    reason = "CAPTCHA / human verification challenge"
     try:
         url_lower = (driver.current_url or "").lower()
         if "/sorry/" in url_lower:
             captcha_present = True
+            reason = "Google /sorry/ verification page"
+        elif "accounts.google." in url_lower:
+            captcha_present = True
+            reason = "Google sign-in verification page"
         elif driver.find_elements(By.CSS_SELECTOR, "form#captcha-form, iframe[src*='recaptcha'], div.g-recaptcha, #recaptcha"):
             captcha_present = True
         else:
             body_sample = (driver.execute_script("return document.body ? document.body.innerText : ''") or "").lower()
-            if "unusual traffic" in body_sample or "not a robot" in body_sample or "recaptcha" in body_sample:
-                captcha_present = True
+            for marker in (
+                "sign in to confirm",
+                "sign in to verify",
+                "verify that you are human",
+                "verify you are human",
+                "confirm you're not a robot",
+                "confirm you are not a robot",
+                "unusual traffic",
+                "not a robot",
+                "recaptcha",
+            ):
+                if marker in body_sample:
+                    captcha_present = True
+                    reason = f"'{marker}'"
+                    break
     except Exception:
         pass
 
     if captcha_present:
-        say_fn("⚠️ [CAPTCHA / 'NOT A ROBOT' DETECTED] Google presented a human verification challenge!")
-        if headless:
-            say_fn("Unattended headless run cannot complete a CAPTCHA; skipping this proxy.")
-            return False
-        say_fn("👉 Please solve the puzzle / checkbox in the open Chromium window.")
-        say_fn(f"The system is paused and waiting up to {max_wait}s for you to complete it...")
-        try:
-            driver.switch_to.window(driver.current_window_handle)
-        except Exception:
-            pass
-
-        # Wait (in short slices, so Stop works) until search results are restored
-        deadline = time.monotonic() + max_wait
-        while time.monotonic() < deadline:
-            if stop_event is not None and stop_event.is_set():
-                raise AuditStopped()
-            try:
-                if driver.find_elements(By.CSS_SELECTOR, "#search, div#rso, div#search"):
-                    say_fn("✅ CAPTCHA solved by user! Resuming automated search and navigation...")
-                    time.sleep(2.0)
-                    return True
-            except Exception:
-                break
-            time.sleep(1.0)
-        say_fn("Timed out waiting for CAPTCHA resolution.")
+        say_fn(f"⚠️ [HUMAN VERIFY / SIGN-IN DETECTED] Google showed {reason} — closing window and retrying same keyword with a different IP.")
         return False
 
     return True
@@ -1175,41 +1172,229 @@ def open_marked_target(driver, dest: str | None = None, referer: str | None = No
 
 
 _TOPUP_LOCK = threading.Lock()
-TOPUP_BATCH = 10      # how many new proxies to fetch when unused IPs run out
-MAX_TOPUPS_PER_RUN = 5
+TOPUP_BATCH = 15      # how many new proxies to fetch when unused IPs run out
+MAX_TOPUPS_PER_RUN = 50
 
 
 def _lease_fresh_proxy(proxy_manager, say, label: str, stop_event: threading.Event, topups: list):
     """
-    Lease a proxy whose IP has not been used by any earlier search in this run.
-    If every IP in the pool has been used, fetch more proxies (one worker at a
-    time) and try again. Never falls back to re-using an IP.
+    Lease a proxy whose IP has not been used by any earlier search in this cycle.
+    If every IP in the pool has been used, fetch more proxies automatically.
+    If online sources are temporarily exhausted, recycle healthy non-blocked pool
+    IPs (still guaranteeing no two concurrent windows ever share an IP) so the
+    system never runs out of IPs during cycles.
     """
     if not hasattr(proxy_manager, "acquire_fresh_proxy"):
         return proxy_manager.acquire_unique_proxy(timeout=15.0)
 
-    for _ in range(MAX_TOPUPS_PER_RUN + 1):
+    for _ in range(4):
         if stop_event.is_set():
             return None
-        leased = proxy_manager.acquire_fresh_proxy(timeout=5.0)
+        leased = proxy_manager.acquire_fresh_proxy(timeout=3.0)
         if leased:
             return leased
         with _TOPUP_LOCK:
-            # Another worker may have topped up while we waited for the lock
             if proxy_manager.unused_ip_count() > 0:
                 continue
-            if topups[0] >= MAX_TOPUPS_PER_RUN or stop_event.is_set():
+            if stop_event.is_set():
                 return None
             topups[0] += 1
-            say(f"{label} All proxy IPs in the pool were already used this run. "
-                f"Fetching {TOPUP_BATCH} new IPs (top-up {topups[0]}/{MAX_TOPUPS_PER_RUN})...")
+            say(f"{label} All pooled IPs used — fetching {TOPUP_BATCH} fresh IPs (top-up #{topups[0]})...")
             try:
                 res = proxy_manager.refresh(target_valid=TOPUP_BATCH, merge=True)
                 say(f"{label} Top-up added {proxy_manager.unused_ip_count()} unused IPs "
                     f"(pool now {res.get('valid', '?')}).")
             except Exception as err:
-                say(f"{label} Proxy top-up failed: {err}")
-    return None
+                say(f"{label} Proxy top-up note: {err}")
+
+            # If fresh online sources yielded no unused IPs, recycle healthy pooled IPs
+            if proxy_manager.unused_ip_count() == 0 and hasattr(proxy_manager, "recycle_used_ips"):
+                recycled = proxy_manager.recycle_used_ips()
+                if recycled > 0:
+                    say(f"{label} ♻️ Recycled {recycled} healthy non-blocked IPs so cycles never run out.")
+
+    # Final fallback: acquire any currently idle unique IP
+    return proxy_manager.acquire_unique_proxy(timeout=12.0)
+
+
+def _wander_target_site(
+    driver,
+    guard: SiteGuard,
+    start_url: str,
+    allowed: list[str],
+    base_url: str,
+    seconds_per_page: int,
+    worker_label: str,
+    say,
+    nap,
+    check_stop,
+) -> None:
+    """
+    Human-like site wandering:
+    - Smoothly scrolls up and down through sections
+    - Pauses on IPO graphs / charts (canvas, svg, chart containers)
+    - Clicks IPO items on lists/tables and explores internal pages & features
+    - Strictly keeps the browser on the target domain via SiteGuard
+    """
+    wander_deadline = time.monotonic() + seconds_per_page
+    visited_urls = {start_url.split("#")[0].rstrip("/")}
+    clicked_ipo_keys: set[str] = set()
+    last_good_url = start_url
+
+    def inspect_graphs_on_page():
+        if wander_deadline - time.monotonic() < 3:
+            return
+        try:
+            charts = driver.find_elements(
+                By.CSS_SELECTOR,
+                "canvas, svg[class*='chart'], svg[class*='recharts'], [class*='chart'], [class*='graph'], [id*='chart'], [id*='graph'], [class*='apexcharts']",
+            )
+            visible_charts = []
+            for c in charts:
+                try:
+                    if c.is_displayed() and c.size.get("width", 0) >= 120 and c.size.get("height", 0) >= 80:
+                        visible_charts.append(c)
+                except Exception:
+                    continue
+            if visible_charts:
+                chart = random.choice(visible_charts[:4])
+                say(f"{worker_label} 📊 Inspecting IPO chart / graph...")
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", chart)
+                nap(random.randint(1800, 3000))
+                guard.ensure_on_target(driver, last_good_url)
+        except AuditStopped:
+            raise
+        except Exception:
+            pass
+
+    def collect_wander_targets():
+        ipo_targets = []
+        feature_targets = []
+        cur_url = driver.current_url or base_url
+
+        # 1) Links (a[href]) categorized into IPO links vs feature/section links
+        for a in driver.find_elements(By.CSS_SELECTOR, "a[href]"):
+            try:
+                if not a.is_displayed():
+                    continue
+                raw_href = (a.get_attribute("href") or "").strip()
+                if not raw_href or raw_href.startswith(("javascript:", "mailto:", "tel:")):
+                    continue
+                if any(ext in raw_href.lower() for ext in ["apple.com", "google.com", "linkedin.com", "play.google", "twitter.com", "facebook.com"]):
+                    continue
+                if a.get_attribute("download") is not None:
+                    continue
+                target_attr = (a.get_attribute("target") or "").strip().lower()
+                if target_attr and target_attr not in ("_self", "_top", "_parent"):
+                    continue
+
+                if raw_href.startswith("#") and len(raw_href) > 2:
+                    key = f"{cur_url.split('#')[0]}{raw_href}"
+                    if key not in visited_urls:
+                        feature_targets.append((a, key, True, "section"))
+                    continue
+
+                full_cand = urljoin(cur_url, raw_href)
+                clean_cand = full_cand.split("#")[0].rstrip("/")
+                if not is_allowed_site(clean_cand, allowed) or clean_cand in visited_urls:
+                    continue
+
+                txt = (a.text or "").strip().lower()
+                href_low = clean_cand.lower()
+                if "ipo" in href_low or "ipo" in txt or a.find_elements(By.XPATH, "./ancestor::table | ./ancestor::tbody"):
+                    ipo_targets.append((a, clean_cand, False, f"IPO: {txt[:35] or clean_cand}"))
+                else:
+                    feature_targets.append((a, clean_cand, False, txt[:35] or clean_cand))
+            except Exception:
+                continue
+
+        # 2) Clickable IPO rows/cards (e.g. React/SPA table rows or cards without <a>)
+        for row in driver.find_elements(By.CSS_SELECTOR, "table tbody tr, [class*='ipo'][role='button'], [class*='ipo-card'], [data-href*='ipo']"):
+            try:
+                if not row.is_displayed():
+                    continue
+                txt = " ".join((row.text or "").split())[:50]
+                if not txt or txt in clicked_ipo_keys:
+                    continue
+                if row.find_elements(By.CSS_SELECTOR, "a[href]"):
+                    continue  # already captured as an <a> link above
+                ipo_targets.append((row, txt, False, f"IPO row: {txt[:35]}"))
+            except Exception:
+                continue
+
+        return ipo_targets, feature_targets
+
+    while time.monotonic() < wander_deadline:
+        check_stop()
+        try:
+            page_height = driver.execute_script(
+                "return Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.scrollHeight, 1000);"
+            )
+        except Exception:
+            page_height = 2000
+
+        current_y = 0
+        direction = 1
+        scroll_cycles = random.randint(2, 5)
+
+        for _ in range(scroll_cycles):
+            if time.monotonic() >= wander_deadline:
+                break
+            step = random.randint(160, 320) * direction
+            current_y = max(0, min(current_y + step, page_height))
+            driver.execute_script("window.scrollTo({top: arguments[0], behavior: 'smooth'});", current_y)
+            nap(int(random.uniform(1.2, 2.5) * 1000))
+            if guard.ensure_on_target(driver, last_good_url):
+                break
+            if current_y >= page_height - 300:
+                direction = -1
+                nap(900)
+            elif current_y <= 120:
+                direction = 1
+
+        if time.monotonic() >= wander_deadline:
+            break
+
+        # Pause to view any IPO graph/chart on the current page
+        inspect_graphs_on_page()
+        if wander_deadline - time.monotonic() <= 4:
+            break
+
+        try:
+            ipo_targets, feature_targets = collect_wander_targets()
+            pool = ipo_targets if ipo_targets and (not feature_targets or random.random() < 0.65) else feature_targets
+            if not pool:
+                pool = ipo_targets or feature_targets
+
+            if pool:
+                target_el, target_key, is_section, label_txt = random.choice(pool[:15])
+                say(f"{worker_label} 🖱️ Clicking {label_txt}...")
+                try:
+                    driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", target_el)
+                    time.sleep(0.5)
+                    target_el.click()
+                except Exception:
+                    try:
+                        driver.execute_script("arguments[0].click();", target_el)
+                    except Exception:
+                        pass
+
+                nap(1400)
+                if not is_section:
+                    _wait_ready(driver, 15.0)
+                if not guard.ensure_on_target(driver, last_good_url):
+                    last_good_url = driver.current_url or last_good_url
+                if target_key.startswith("http"):
+                    visited_urls.add(target_key)
+                else:
+                    clicked_ipo_keys.add(target_key)
+                inspect_graphs_on_page()
+                nap(random.randint(1200, 2200))
+        except AuditStopped:
+            raise
+        except Exception as w_err:
+            say(f"{worker_label} Wander notice: {w_err}")
+            nap(1200)
 
 
 def _execute_worker_task(
@@ -1477,106 +1662,21 @@ def _execute_worker_task(
                         completed = True
                         break
 
-            # Wander the target site for the user-defined time
-            say(f"[Win #{worker_id + 1}] Wandering {final_url} for {seconds_per_page} seconds...")
-            wander_start = time.monotonic()
-            wander_deadline = wander_start + seconds_per_page
-            visited_wander_urls = [final_url.split("#")[0].rstrip("/")]
-            last_good_url = final_url  # where to return if the tab ever leaves the target
-
-            while time.monotonic() < wander_deadline:
-                check_stop()
-                try:
-                    page_height = driver.execute_script(
-                        "return Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.scrollHeight, 1000);"
-                    )
-                except Exception:
-                    page_height = 2000
-
-                current_y = 0
-                direction = 1
-                scroll_cycles = random.randint(3, 6)
-
-                for _ in range(scroll_cycles):
-                    if time.monotonic() >= wander_deadline:
-                        break
-                    step = random.randint(140, 280) * direction
-                    current_y = max(0, min(current_y + step, page_height))
-                    driver.execute_script("window.scrollTo({top: arguments[0], behavior: 'smooth'});", current_y)
-                    pause = random.uniform(1.5, 3.0)
-                    nap(int(pause * 1000))
-                    # Watchdog: a page script/timer must never move us to another website
-                    if guard.ensure_on_target(driver, last_good_url):
-                        break
-
-                    if current_y >= page_height - 300:
-                        direction = -1
-                        nap(1000)
-                    elif current_y <= 120:
-                        direction = 1
-
-                if time.monotonic() >= wander_deadline:
-                    break
-
-                try:
-                    links_els = driver.find_elements(By.CSS_SELECTOR, "a[href]")
-                    candidates = []
-                    cur_page_url = driver.current_url or t_info["base_url"]
-                    for a in links_els:
-                        try:
-                            raw_href = (a.get_attribute("href") or "").strip()
-                            if not raw_href or raw_href.startswith("javascript:") or raw_href.startswith("mailto:") or raw_href.startswith("tel:"):
-                                continue
-                            if any(ext in raw_href.lower() for ext in ["apple.com", "google.com", "linkedin.com", "play.google"]):
-                                continue
-                            if a.get_attribute("download") is not None:
-                                continue
-                            if raw_href.startswith("#") and len(raw_href) > 2:
-                                section_key = f"{cur_page_url.split('#')[0]}{raw_href}"
-                                if section_key not in visited_wander_urls:
-                                    candidates.append((a, section_key, True))
-                                continue
-
-                            full_cand = urljoin(cur_page_url, raw_href)
-                            target_attr = (a.get_attribute("target") or "").strip().lower()
-                            if target_attr and target_attr not in ("_self", "_top", "_parent"):
-                                continue  # avoid opening extra tabs
-
-                            clean_cand = full_cand.split("#")[0].rstrip("/")
-                            if is_allowed_site(clean_cand, allowed) and clean_cand not in visited_wander_urls:
-                                candidates.append((a, clean_cand, False))
-                        except Exception:
-                            continue
-
-                    if candidates and (wander_deadline - time.monotonic() > 4):
-                        target_anchor, target_next_url, is_section = random.choice(candidates[:15])
-                        say(f"[Win #{worker_id + 1}] Wandering to next section: {target_next_url}...")
-                        try:
-                            driver.execute_script(
-                                "arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});",
-                                target_anchor,
-                            )
-                            time.sleep(0.5)
-                            target_anchor.click()
-                        except Exception:
-                            try:
-                                driver.execute_script("arguments[0].click();", target_anchor)
-                            except Exception:
-                                pass
-
-                        nap(1500)
-                        if not is_section:
-                            _wait_ready(driver, 15.0)
-                        # Close stray tabs; return if this tab is not on the target
-                        if not guard.ensure_on_target(driver, last_good_url):
-                            last_good_url = driver.current_url
-                        visited_wander_urls.append(target_next_url)
-                        nap(random.randint(1500, 2500))
-                except AuditStopped:
-                    raise
-                except Exception as w_err:
-                    say(f"[Win #{worker_id + 1}] Wander notice: {w_err}")
-                    nap(1500)
+            # Wander the target site like a real human: scroll up/down, inspect graphs,
+            # click IPO items from lists, and explore internal pages & features.
+            say(f"[Win #{worker_id + 1}] Wandering {final_url} for {seconds_per_page} seconds (IPOs, graphs & features)...")
+            _wander_target_site(
+                driver=driver,
+                guard=guard,
+                start_url=final_url,
+                allowed=allowed,
+                base_url=t_info["base_url"],
+                seconds_per_page=seconds_per_page,
+                worker_label=f"[Win #{worker_id + 1}]",
+                say=say,
+                nap=nap,
+                check_stop=check_stop,
+            )
 
             add_row(
                 search_keyword=target_kw,
@@ -1633,8 +1733,10 @@ def _execute_worker_task(
                 f"start with a new IP (round {search_round + 1}/{MAX_SEARCH_ROUNDS})...")
         except ProxyBlocked as exc:
             last_error = f"Proxy blocked: {exc}"
-            say(f"[Win #{worker_id + 1}] ⛔ Google blocked / not secure via {proxy_ip} ({exc}). "
-                f"Closing window and retrying '{target_kw}' with another proxy "
+            if hasattr(proxy_manager, "mark_blocked"):
+                proxy_manager.mark_blocked(proxy)
+            say(f"[Win #{worker_id + 1}] ⛔ Google blocked / human-verify via {proxy_ip} ({exc}). "
+                f"Closing window and retrying '{target_kw}' with another IP "
                 f"(attempt {attempt}/{MAX_PROXY_ATTEMPTS + MAX_SEARCH_ROUNDS})...")
         except SeleniumTimeoutError as exc:
             last_error = f"Browser/navigation timeout: {str(exc)[:160]}"
