@@ -660,6 +660,7 @@ _SNAPSHOT_JS = r"""(arg) => {
 
 
 _ACCEPT_COOKIES_JS = r"""() => {
+    document.querySelectorAll('[data-ca-cookie]').forEach(e => e.removeAttribute('data-ca-cookie'));
     const selectors = [
         'button#L2AGLb',
         '#onetrust-accept-btn-handler',
@@ -669,6 +670,8 @@ _ACCEPT_COOKIES_JS = r"""() => {
         '[data-testid*="cookie-accept"]',
         'button[id*="accept-cookie"]',
         'button[class*="accept-cookie"]',
+        'a[id*="accept-cookie"]',
+        'a[class*="accept-cookie"]',
     ];
     const isVis = (el) => {
         if (!el) return false;
@@ -679,14 +682,17 @@ _ACCEPT_COOKIES_JS = r"""() => {
     };
     for (const sel of selectors) {
         const el = document.querySelector(sel);
-        if (isVis(el)) { el.click(); return sel; }
+        if (isVis(el)) {
+            el.setAttribute('data-ca-cookie', '1');
+            return (el.innerText || el.value || sel).replace(/\s+/g, ' ').trim().slice(0, 40);
+        }
     }
     const acceptRe = /^(accept all|accept all cookies|accept cookies|allow all|allow all cookies|allow cookies|i agree|agree & continue|accept|got it|ok, got it)$/i;
-    for (const el of document.querySelectorAll('button, a[role="button"], input[type="button"], input[type="submit"]')) {
+    for (const el of document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')) {
         if (!isVis(el)) continue;
         const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
         if (txt && acceptRe.test(txt)) {
-            el.click();
+            el.setAttribute('data-ca-cookie', '1');
             return txt;
         }
     }
@@ -694,11 +700,29 @@ _ACCEPT_COOKIES_JS = r"""() => {
 }"""
 
 
-def accept_cookies_if_present(driver) -> bool:
-    """Accept cookie/consent banners on Google or the target website (including consent iframes)."""
+def _click_marked_cookie(driver) -> bool:
+    try:
+        els = driver.find_elements(By.CSS_SELECTOR, "[data-ca-cookie='1']")
+        if not els:
+            return False
+        el = els[0]
+        try:
+            el.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", el)
+        return True
+    except Exception:
+        return False
+
+
+def accept_cookies_if_present(driver, say_fn=None, label: str = "") -> bool:
+    """Accept cookie/consent banners on Google or the target website and log when clicked."""
+    prefix = f"{label} " if label else ""
     try:
         hit = _eval_js(driver, _ACCEPT_COOKIES_JS)
-        if hit:
+        if hit and _click_marked_cookie(driver):
+            if say_fn:
+                say_fn(f"{prefix}🍪 Accepted cookies (clicked '{hit}')")
             time.sleep(0.5)
             return True
     except Exception:
@@ -711,8 +735,11 @@ def accept_cookies_if_present(driver) -> bool:
             try:
                 driver.switch_to.frame(fr)
                 hit = _eval_js(driver, _ACCEPT_COOKIES_JS)
+                clicked = bool(hit and _click_marked_cookie(driver))
                 driver.switch_to.default_content()
-                if hit:
+                if clicked:
+                    if say_fn:
+                        say_fn(f"{prefix}🍪 Accepted cookies in iframe (clicked '{hit}')")
                     time.sleep(0.5)
                     return True
             except Exception:
@@ -725,8 +752,8 @@ def accept_cookies_if_present(driver) -> bool:
     return False
 
 
-def _dismiss_consent(driver):
-    accept_cookies_if_present(driver)
+def _dismiss_consent(driver, say_fn=None, label: str = ""):
+    accept_cookies_if_present(driver, say_fn=say_fn, label=label)
 
 
 def human_type_google_search(
@@ -760,7 +787,7 @@ def human_type_google_search(
         raise ProxyBlocked(f"Google homepage navigation error: {str(nav_err)[:160]}")
 
     check_stop()
-    _dismiss_consent(driver)
+    _dismiss_consent(driver, say_fn=say)
     reason = detect_google_block(driver)
     if reason:
         raise ProxyBlocked(reason)
@@ -816,7 +843,7 @@ def human_type_google_search(
         _wait_ready(driver, 25.0)
 
     check_stop()
-    _dismiss_consent(driver)
+    _dismiss_consent(driver, say_fn=say)
     reason = detect_google_block(driver)
     if reason:
         raise ProxyBlocked(reason)
@@ -1627,6 +1654,7 @@ def _wander_target_site(
 
             if not is_section:
                 _wait_ready(driver, 12.0)
+                accept_cookies_if_present(driver, say_fn=say, label=worker_label)
 
             if not guard.ensure_on_target(driver, last_good_url):
                 last_good_url = driver.current_url or last_good_url
@@ -1883,7 +1911,7 @@ def _execute_worker_task(
 
             say(f"[Win #{worker_id + 1}] Waiting for the target page to fully load...")
             _wait_ready(driver, 30.0)
-            accept_cookies_if_present(driver)
+            accept_cookies_if_present(driver, say_fn=say, label=f"[Win #{worker_id + 1}]")
             nap(1200)
 
             final_url = driver.current_url
