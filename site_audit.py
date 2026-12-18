@@ -570,7 +570,8 @@ _SNAPSHOT_JS = r"""(arg) => {
         }
         return u.href;
     };
-    const BREADCRUMB_RE = new RegExp('^(?:https?:\\/\\/)?(?:www\\.)?' + ESC_ROOT + '(?:\\s|\\/|›|$)', 'i');
+    const BREADCRUMB_RE = new RegExp('(?:^|\\s|https?:\\/\\/)(?:www\\.)?' + ESC_ROOT + '(?:\\s|\\/|›|$)', 'i');
+    const NOT_PREFIX_RE = new RegExp('[a-z0-9.\\/-]' + ESC_ROOT, 'i');
 
     const destOf = (el) => {
         const attrs = [
@@ -643,7 +644,7 @@ _SNAPSHOT_JS = r"""(arg) => {
     if (!cands.length) {
         for (const el of document.querySelectorAll('cite, span, div')) {
             const txt = (el.textContent || '').trim();
-            if (!txt || txt.length > 180 || !BREADCRUMB_RE.test(txt) || !rendered(el)) continue;
+            if (!txt || txt.length > 180 || !BREADCRUMB_RE.test(txt) || NOT_PREFIX_RE.test(txt.replace(/https?:\/\/(www\.)?/i, '')) || !rendered(el)) continue;
             if (el.closest('#tads, #tadsb, #bottomads, [data-text-ad], [data-ad-slot], [aria-label="Ads"], [aria-label="Sponsored"]')) continue;
             let link = el.closest('a[href], a[ping], [data-href], [data-url], [role="link"]');
             if (!link) {
@@ -1002,26 +1003,33 @@ def _snapshot(driver, excluded_list, target_info: dict | None = None):
             "visibleLinks": 0, "mentions": [], "scrollY": 0, "atBottom": False, "error": True}
 
 
-# Scroll one step and wait until the scroll has really finished and any
-# lazily-loaded results have been added, instead of a fixed sleep.
-_SCROLL_AND_SETTLE_JS = r"""async (frac) => {
+# Scroll one single website result at a time and wait until the scroll and DOM settle.
+_SCROLL_AND_SETTLE_JS = r"""async () => {
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     const before = Math.round(window.scrollY);
-    const step = Math.min(260, Math.max(160, Math.round(window.innerHeight * frac)));
+    let step = 120;
+    const headings = Array.from(document.querySelectorAll('#rso h3, #search h3, #main h3, [role="heading"]'));
+    for (const h of headings) {
+        const r = h.getBoundingClientRect();
+        if (r.height > 4 && r.top > 95 && r.top <= 360) {
+            step = Math.max(85, Math.min(180, Math.round(r.top - 75)));
+            break;
+        }
+    }
     window.scrollBy({top: step, behavior: 'smooth'});
     let last = -1, same = 0;
     const t0 = performance.now();
-    while (performance.now() - t0 < 1500) {          // scroll finished?
-        await sleep(80);
+    while (performance.now() - t0 < 1200) {          // scroll finished?
+        await sleep(70);
         const y = Math.round(window.scrollY);
         if (y === last) { if (++same >= 2) break; } else { same = 0; last = y; }
     }
     let links = -1;
-    for (let i = 0; i < 8; i++) {                     // DOM stopped changing?
+    for (let i = 0; i < 6; i++) {                     // DOM stopped changing?
         const n = document.querySelectorAll('a[href]').length;
         if (n === links) break;
         links = n;
-        await sleep(150);
+        await sleep(120);
     }
     return {before, after: Math.round(window.scrollY)};
 }"""
@@ -1044,7 +1052,7 @@ def scan_results_for_target(
     say_fn,
     label: str,
     excluded: set | None = None,
-    max_snapshots: int = 80,
+    max_snapshots: int = 150,
     target_info: dict | None = None,
 ):
     """
@@ -1105,7 +1113,7 @@ def scan_results_for_target(
                 break
 
         try:
-            moved = _eval_async_js(driver, _SCROLL_AND_SETTLE_JS, 0.30)
+            moved = _eval_async_js(driver, _SCROLL_AND_SETTLE_JS)
             if not isinstance(moved, dict) or "before" not in moved:
                 time.sleep(0.6)
                 continue
