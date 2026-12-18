@@ -258,6 +258,18 @@ def context_geo_kwargs(profile: dict) -> dict:
     return kwargs
 
 
+_DATACENTER_ISP_TOKENS = (
+    "amazon", "aws", "microsoft", "azure", "google", "digitalocean", "linode",
+    "vultr", "ovh", "hetzner", "oracle", "alibaba", "tencent", "contabo",
+    "choopa", "scaleway", "leaseweb", "clouvider", "kamatera", "akamai",
+)
+
+
+def _is_datacenter_isp(isp: str) -> bool:
+    low = (isp or "").lower()
+    return any(tok in low for tok in _DATACENTER_ISP_TOKENS)
+
+
 class FreeProxyManager:
     # Dedicated India-specific proxy sources (LOCAL mode) — 12+ distinct feeds
     # so 10 devices can each fetch from their own assigned source(s) without collision.
@@ -666,13 +678,18 @@ class FreeProxyManager:
                         "mode": self.mode, "stale": True}
             kept_previous = False
             if merge:
-                self._pool = list(dict.fromkeys(self._pool + valid_proxies))
+                combined = list(dict.fromkeys(self._pool + valid_proxies))
                 self._proxy_details = {**self._proxy_details, **details_map}
+                # Put residential / broadband / mobile ISPs ahead of datacenter IPs
+                self._pool = sorted(combined, key=lambda p: _is_datacenter_isp(self._proxy_details.get(p, {}).get("isp", "")))
             elif not valid_proxies and keep_on_empty and self._pool:
                 kept_previous = True  # nothing new found: keep the pool we already have
             else:
-                self._pool = list(dict.fromkeys(valid_proxies))
                 self._proxy_details = details_map
+                self._pool = sorted(
+                    list(dict.fromkeys(valid_proxies)),
+                    key=lambda p: _is_datacenter_isp(self._proxy_details.get(p, {}).get("isp", "")),
+                )
             self._rr = 0
             if not kept_previous:
                 self.last_refresh = time.time()

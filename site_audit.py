@@ -354,8 +354,22 @@ def create_chrome_driver(
                     Object.defineProperty(Navigator.prototype, 'webdriver', {{ get: () => undefined }});
                     Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => {langs_js} }});
                     Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {{ get: () => 5 }});
+                    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {{ get: () => 8 }});
+                    Object.defineProperty(Navigator.prototype, 'deviceMemory', {{ get: () => 8 }});
                     if (!window.chrome) window.chrome = {{}};
                     if (!window.chrome.runtime) window.chrome.runtime = {{}};
+                    // Mask Windows desktop GPU with Pixel ARM Mali GPU so Android UA + WebGL match
+                    const patchWebGL = (proto) => {{
+                        if (!proto || !proto.getParameter) return;
+                        const orig = proto.getParameter;
+                        proto.getParameter = function(param) {{
+                            if (param === 37445) return 'ARM';
+                            if (param === 37446) return 'Mali-G715';
+                            return orig.apply(this, arguments);
+                        }};
+                    }};
+                    if (window.WebGLRenderingContext) patchWebGL(WebGLRenderingContext.prototype);
+                    if (window.WebGL2RenderingContext) patchWebGL(WebGL2RenderingContext.prototype);
                 """
             },
         )
@@ -923,25 +937,32 @@ def human_type_google_search(
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", search_box)
         except Exception:
             pass
+        # Natural human warmup: slight mouse movement on homepage before tapping search bar
         try:
-            ActionChains(driver).move_to_element(search_box).pause(random.uniform(0.18, 0.35)).click().perform()
+            ActionChains(driver).move_by_offset(random.randint(20, 60), random.randint(15, 45)).pause(
+                random.uniform(0.2, 0.45)
+            ).move_to_element(search_box).pause(random.uniform(0.25, 0.5)).click().perform()
         except Exception:
             search_box.click()
-        time.sleep(random.uniform(0.3, 0.6))
+        time.sleep(random.uniform(0.35, 0.7))
         try:
             search_box.clear()
         except Exception:
             pass
 
-        for ch in keyword:
+        for idx_ch, ch in enumerate(keyword):
             check_stop()
             search_box.send_keys(ch)
             if ch == " ":
+                time.sleep(random.uniform(0.20, 0.36))
+            elif idx_ch > 0 and idx_ch % random.randint(4, 7) == 0:
+                # Brief natural thinking pause mid-word
                 time.sleep(random.uniform(0.18, 0.32))
             else:
-                time.sleep(random.uniform(0.06, 0.16))
+                time.sleep(random.uniform(0.07, 0.17))
 
-        time.sleep(random.uniform(0.35, 0.7))
+        # Let Google autocomplete settle briefly like a real human before pressing Enter
+        time.sleep(random.uniform(0.7, 1.25))
         search_box.send_keys(Keys.RETURN)
 
         # Wait for Google to navigate to the search results page
@@ -2401,7 +2422,7 @@ def run_site_audit(
         t.daemon = True
         threads.append(t)
         t.start()
-        time.sleep(1.2)
+        time.sleep(random.uniform(2.0, 3.5))
 
     for t in threads:
         t.join()
