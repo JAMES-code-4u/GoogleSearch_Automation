@@ -160,8 +160,15 @@ class App(tk.Tk):
         except Exception:
             self._ui_scale = 1.0
         s = self._ui_scale
-        self.geometry(f"{int(1320 * s)}x{int(880 * s)}")
-        self.minsize(int(1120 * s), int(700 * s))
+        sw = max(640, self.winfo_screenwidth())
+        sh = max(480, self.winfo_screenheight())
+        init_w = min(int(1320 * s), max(760, sw - 40))
+        init_h = min(int(880 * s), max(520, sh - 70))
+        min_w = min(int(820 * s), max(580, sw - 60))
+        min_h = min(int(500 * s), max(400, sh - 90))
+        self.geometry(f"{init_w}x{init_h}")
+        self.minsize(min_w, min_h)
+        self._init_w = init_w
         self.configure(bg=C["bg"])
 
         self.ip_mode_var = tk.StringVar(value=MODE_LOCAL)
@@ -332,19 +339,27 @@ class App(tk.Tk):
         body = tk.Frame(self, bg=C["bg"])
         body.pack(fill="both", expand=True)
 
-        # Sidebar (scrollable)
-        side_w = int(372 * self._ui_scale)
-        side_outer = tk.Frame(body, bg=C["bg"], width=side_w)
-        side_outer.pack(side="left", fill="y", padx=(16, 0), pady=16)
+        # Sidebar (scrollable & responsive to window width)
+        base_side_w = min(int(372 * self._ui_scale), max(290, int(self._init_w * 0.34)))
+        side_outer = tk.Frame(body, bg=C["bg"], width=base_side_w)
+        side_outer.pack(side="left", fill="y", padx=(14, 0), pady=14)
         side_outer.pack_propagate(False)
         self.sidebar = self._scrollable(side_outer)
+
+        def _resize_sidebar(e):
+            if e.width > 100:
+                new_sw = min(int(390 * self._ui_scale), max(270, int(e.width * 0.33)))
+                if abs(side_outer.winfo_reqwidth() - new_sw) > 8:
+                    side_outer.configure(width=new_sw)
+
+        body.bind("<Configure>", _resize_sidebar)
 
         self._build_ip_card(self.sidebar)
         self._build_search_card(self.sidebar)
 
         # Main area
         main = tk.Frame(body, bg=C["bg"])
-        main.pack(side="left", fill="both", expand=True, padx=16, pady=16)
+        main.pack(side="left", fill="both", expand=True, padx=14, pady=14)
         self._build_metrics(main)
         self._build_schedule_strip(main)
         self._build_tabs(main)
@@ -361,8 +376,11 @@ class App(tk.Tk):
         win = canvas.create_window((0, 0), window=inner, anchor="nw")
 
         def _sync(_e=None):
-            canvas.configure(scrollregion=canvas.bbox("all"))
-            needs = inner.winfo_reqheight() > canvas.winfo_height()
+            canvas.update_idletasks()
+            bbox = canvas.bbox("all")
+            if bbox:
+                canvas.configure(scrollregion=bbox)
+            needs = inner.winfo_reqheight() > max(1, canvas.winfo_height())
             if needs and not vsb.winfo_ismapped():
                 vsb.pack(side="right", fill="y", padx=(4, 0), before=canvas)
             elif not needs and vsb.winfo_ismapped():
@@ -370,16 +388,38 @@ class App(tk.Tk):
                 canvas.yview_moveto(0)
 
         inner.bind("<Configure>", _sync)
-        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(win, width=e.width), _sync()))
+        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(win, width=max(1, e.width)), _sync()))
         canvas.configure(yscrollcommand=vsb.set)
         canvas.pack(side="left", fill="both", expand=True)
 
-        def _wheel(e):
-            if inner.winfo_reqheight() > canvas.winfo_height():
-                canvas.yview_scroll(int(-e.delta / 120), "units")
+        def _is_descendant(widget, ancestor) -> bool:
+            w = widget
+            while w is not None:
+                if w == ancestor:
+                    return True
+                w = getattr(w, "master", None)
+            return False
 
-        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _wheel))
-        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+        def _wheel(e):
+            if inner.winfo_reqheight() <= max(1, canvas.winfo_height()):
+                return
+            try:
+                hovered = self.winfo_containing(e.x_root, e.y_root)
+            except Exception:
+                hovered = None
+            if hovered is not None and _is_descendant(hovered, outer):
+                # Handle both standard mouse wheel (delta=120) and precision touchpads (delta<120)
+                if getattr(e, "delta", 0):
+                    units = -max(1, abs(int(e.delta)) // 120) if e.delta > 0 else max(1, abs(int(e.delta)) // 120)
+                    canvas.yview_scroll(units, "units")
+                elif getattr(e, "num", None) == 4:
+                    canvas.yview_scroll(-1, "units")
+                elif getattr(e, "num", None) == 5:
+                    canvas.yview_scroll(1, "units")
+
+        self.bind_all("<MouseWheel>", _wheel, add="+")
+        self.bind_all("<Button-4>", _wheel, add="+")
+        self.bind_all("<Button-5>", _wheel, add="+")
         return inner
 
     def _card(self, parent, title: str, subtitle: str | None = None, pady=(0, 14)) -> tk.Frame:
@@ -569,23 +609,24 @@ class App(tk.Tk):
         row = tk.Frame(strip, bg=C["card"])
         row.pack(fill="x", padx=14, pady=(10, 4))
 
+        # Pack Start/Stop buttons on the right FIRST so they never clip on narrow screens
+        self.sched_stop_btn = ttk.Button(row, text="⏹  Stop", style="Danger.TButton", command=self.stop_scheduler,
+                                         state="disabled")
+        self.sched_stop_btn.pack(side="right")
+        self.sched_start_btn = ttk.Button(row, text="⏱  Start", style="Primary.TButton", command=self.start_scheduler)
+        self.sched_start_btn.pack(side="right", padx=(0, 6))
+
         tk.Label(row, text="Recurring schedule", bg=C["card"], fg=C["text"], font=(FONT_SEMI, 10)).pack(side="left")
-        self._field_label(row, "Every").pack(side="left", padx=(16, 6))
+        self._field_label(row, "Every").pack(side="left", padx=(12, 6))
         ttk.Spinbox(row, from_=1, to=1440, width=5, textvariable=self.interval_val_var).pack(side="left")
         ttk.Combobox(row, textvariable=self.interval_unit_var, values=["Minutes", "Hours"], width=8,
                      state="readonly").pack(side="left", padx=(6, 0))
 
         self.auto_refresh_chk = ttk.Checkbutton(row, text="Auto-refresh proxies",
                                                 variable=self.auto_refresh_proxy_var, style="Card.TCheckbutton")
-        self.auto_refresh_chk.pack(side="left", padx=(14, 0))
+        self.auto_refresh_chk.pack(side="left", padx=(12, 0))
         ttk.Checkbutton(row, text="Unattended", variable=self.unattended_var,
-                        style="Card.TCheckbutton").pack(side="left", padx=(10, 0))
-
-        self.sched_stop_btn = ttk.Button(row, text="⏹  Stop", style="Danger.TButton", command=self.stop_scheduler,
-                                         state="disabled")
-        self.sched_stop_btn.pack(side="right")
-        self.sched_start_btn = ttk.Button(row, text="⏱  Start", style="Primary.TButton", command=self.start_scheduler)
-        self.sched_start_btn.pack(side="right", padx=(0, 6))
+                        style="Card.TCheckbutton").pack(side="left", padx=(8, 0))
 
         status = tk.Frame(strip, bg=C["card"])
         status.pack(fill="x", padx=14, pady=(0, 10))

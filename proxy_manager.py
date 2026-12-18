@@ -246,15 +246,24 @@ def context_geo_kwargs(profile: dict) -> dict:
 
 
 class FreeProxyManager:
-    # Dedicated India-specific proxy sources (LOCAL mode)
+    # Dedicated India-specific proxy sources (LOCAL mode) — 12+ distinct feeds
+    # so 10 devices can each fetch from their own assigned source(s) without collision.
     INDIA_SOURCES = [
         "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/IN/data.txt",
         "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=IN&ssl=all&anonymity=all",
         "https://api.proxyscrape.com/v3/free-proxy-list/get?request=displayproxies&protocol=http&proxy_format=ipport&format=text&country=IN",
         "https://proxylist.geonode.com/api/proxy-list?country=IN&protocols=http%2Chttps&limit=100&page=1&sort_by=lastChecked&sort_type=desc",
+        "https://proxylist.geonode.com/api/proxy-list?country=IN&protocols=http%2Chttps&limit=100&page=2&sort_by=lastChecked&sort_type=desc",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=https&timeout=10000&country=IN",
+        "https://www.proxy-list.download/api/v1/get?type=http&country=IN",
+        "https://www.proxy-list.download/api/v1/get?type=https&country=IN",
+        "https://api.openproxylist.xyz/http.txt",
+        "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/http.txt",
+        "https://raw.githubusercontent.com/officialputuid/KangProxy/KangProxy/http/http.txt",
+        "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt",
     ]
 
-    # Worldwide sources (INTERNATIONAL mode, and LOCAL-mode top-up)
+    # Worldwide sources (INTERNATIONAL mode, and LOCAL-mode top-up) — 14+ distinct feeds
     GLOBAL_SOURCES = [
         "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
         "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
@@ -262,13 +271,21 @@ class FreeProxyManager:
         "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
         "https://api.proxyscrape.com/v3/free-proxy-list/get?request=displayproxies&protocol=http&proxy_format=ipport&format=text",
         "https://proxylist.geonode.com/api/proxy-list?protocols=http%2Chttps&limit=150&page=1&sort_by=lastChecked&sort_type=desc",
+        "https://proxylist.geonode.com/api/proxy-list?protocols=http%2Chttps&limit=150&page=2&sort_by=lastChecked&sort_type=desc",
+        "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+        "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/generated/http_proxies.txt",
+        "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt",
+        "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/http.txt",
+        "https://raw.githubusercontent.com/prxchk/proxy-list/main/http.txt",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&ssl=all&anonymity=all",
+        "https://www.proxy-list.download/api/v1/get?type=http",
     ]
 
     def __init__(
         self,
         timeout: float = 3.0,
-        max_candidates: int = 400,
-        workers: int = 80,
+        max_candidates: int = 1200,
+        workers: int = 100,
         mode: str | None = None,
         country_filter: str | None = None,
     ):
@@ -441,17 +458,48 @@ class FreeProxyManager:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sources), 3)) as ex:
             list(ex.map(fetch, sources))
 
+    def _sources_for_slot(self, sources: list[str]) -> tuple[list[str], list[str]]:
+        """
+        Assign each device (slot_index out of slot_count) its own dedicated source(s)
+        so 10 devices running at the same interval fetch from different sources
+        and never rate-limit or disrupt each other.
+        """
+        if not sources:
+            return [], []
+        if self.slot_count <= 1:
+            return list(sources), []
+        primary = [sources[i] for i in range(self.slot_index, len(sources), self.slot_count)]
+        if not primary:
+            primary = [sources[self.slot_index % len(sources)]]
+        primary_set = set(primary)
+        # Rotate secondary sources per slot so even fallback order differs per device
+        rotated = [sources[(self.slot_index + k) % len(sources)] for k in range(len(sources))]
+        secondary = [u for u in rotated if u not in primary_set]
+        return primary, secondary
+
     def scrape_candidates(self, max_age: float = SOURCE_CACHE_TTL) -> list[str]:
         found: set[str] = set()
 
         if self.mode == MODE_LOCAL:
-            self._fetch_sources(self.INDIA_SOURCES, found, max_age=max_age)
-            # Top up from global lists (validation still enforces IN-only)
-            if len(found) < 100:
-                self._fetch_sources(self.GLOBAL_SOURCES, found, line_limit=500, max_age=max_age)
+            primary_in, secondary_in = self._sources_for_slot(self.INDIA_SOURCES)
+            self._fetch_sources(primary_in, found, max_age=max_age)
+            my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
+            if my_slot_count < 80 and secondary_in:
+                self._fetch_sources(secondary_in, found, max_age=max_age)
+                my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
+            # Top up from this device's assigned global lists (validation still enforces IN-only)
+            if my_slot_count < 120:
+                primary_gl, secondary_gl = self._sources_for_slot(self.GLOBAL_SOURCES)
+                self._fetch_sources(primary_gl, found, line_limit=800, max_age=max_age)
+                my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
+                if my_slot_count < 120 and secondary_gl:
+                    self._fetch_sources(secondary_gl[:4], found, line_limit=500, max_age=max_age)
         else:
-            # Global lists; validation rejects any IN exit IP
-            self._fetch_sources(self.GLOBAL_SOURCES, found, line_limit=1500, max_age=max_age)
+            primary_gl, secondary_gl = self._sources_for_slot(self.GLOBAL_SOURCES)
+            self._fetch_sources(primary_gl, found, line_limit=1500, max_age=max_age)
+            my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
+            if my_slot_count < 150 and secondary_gl:
+                self._fetch_sources(secondary_gl, found, line_limit=1200, max_age=max_age)
 
         # Keep only proxies whose host belongs to this computer's slot
         candidates = [c for c in found if self._ip_in_my_slot(urlparse(c).hostname or "")]

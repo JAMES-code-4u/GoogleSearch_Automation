@@ -659,20 +659,74 @@ _SNAPSHOT_JS = r"""(arg) => {
 }"""
 
 
-def _dismiss_consent(driver):
+_ACCEPT_COOKIES_JS = r"""() => {
+    const selectors = [
+        'button#L2AGLb',
+        '#onetrust-accept-btn-handler',
+        '.cky-btn-accept',
+        '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+        '[data-testid*="accept-cookie"]',
+        '[data-testid*="cookie-accept"]',
+        'button[id*="accept-cookie"]',
+        'button[class*="accept-cookie"]',
+    ];
+    const isVis = (el) => {
+        if (!el) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 10 && r.height > 10;
+    };
+    for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (isVis(el)) { el.click(); return sel; }
+    }
+    const acceptRe = /^(accept all|accept all cookies|accept cookies|allow all|allow all cookies|allow cookies|i agree|agree & continue|accept|got it|ok, got it)$/i;
+    for (const el of document.querySelectorAll('button, a[role="button"], input[type="button"], input[type="submit"]')) {
+        if (!isVis(el)) continue;
+        const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (txt && acceptRe.test(txt)) {
+            el.click();
+            return txt;
+        }
+    }
+    return '';
+}"""
+
+
+def accept_cookies_if_present(driver) -> bool:
+    """Accept cookie/consent banners on Google or the target website (including consent iframes)."""
     try:
-        btns = driver.find_elements(By.CSS_SELECTOR, "button#L2AGLb")
-        if not btns:
-            for b in driver.find_elements(By.TAG_NAME, "button"):
-                txt = (b.text or "").strip().lower()
-                if txt in ("accept all", "i agree"):
-                    btns = [b]
-                    break
-        if btns and btns[0].is_displayed():
-            btns[0].click()
-            time.sleep(0.6)
+        hit = _eval_js(driver, _ACCEPT_COOKIES_JS)
+        if hit:
+            time.sleep(0.5)
+            return True
     except Exception:
         pass
+
+    # Check common consent iframes (Google / CMP)
+    try:
+        frames = driver.find_elements(By.CSS_SELECTOR, "iframe[src*='consent'], iframe[id*='sp_message_iframe'], iframe[title*='consent' i]")
+        for fr in frames[:3]:
+            try:
+                driver.switch_to.frame(fr)
+                hit = _eval_js(driver, _ACCEPT_COOKIES_JS)
+                driver.switch_to.default_content()
+                if hit:
+                    time.sleep(0.5)
+                    return True
+            except Exception:
+                try:
+                    driver.switch_to.default_content()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return False
+
+
+def _dismiss_consent(driver):
+    accept_cookies_if_present(driver)
 
 
 def human_type_google_search(
@@ -1829,7 +1883,8 @@ def _execute_worker_task(
 
             say(f"[Win #{worker_id + 1}] Waiting for the target page to fully load...")
             _wait_ready(driver, 30.0)
-            nap(1500)
+            accept_cookies_if_present(driver)
+            nap(1200)
 
             final_url = driver.current_url
             if not is_allowed_site(final_url, allowed):
