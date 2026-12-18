@@ -947,7 +947,8 @@ def _snapshot(driver, excluded_list, target_info: dict | None = None):
 _SCROLL_AND_SETTLE_JS = r"""async (frac) => {
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     const before = Math.round(window.scrollY);
-    window.scrollBy({top: Math.round(window.innerHeight * frac), behavior: 'smooth'});
+    const step = Math.min(260, Math.max(160, Math.round(window.innerHeight * frac)));
+    window.scrollBy({top: step, behavior: 'smooth'});
     let last = -1, same = 0;
     const t0 = performance.now();
     while (performance.now() - t0 < 1500) {          // scroll finished?
@@ -983,7 +984,7 @@ def scan_results_for_target(
     say_fn,
     label: str,
     excluded: set | None = None,
-    max_snapshots: int = 40,
+    max_snapshots: int = 80,
     target_info: dict | None = None,
 ):
     """
@@ -1044,7 +1045,7 @@ def scan_results_for_target(
                 break
 
         try:
-            moved = _eval_async_js(driver, _SCROLL_AND_SETTLE_JS, 0.75)
+            moved = _eval_async_js(driver, _SCROLL_AND_SETTLE_JS, 0.30)
             if not isinstance(moved, dict) or "before" not in moved:
                 time.sleep(0.6)
                 continue
