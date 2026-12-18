@@ -680,23 +680,39 @@ _ACCEPT_COOKIES_JS = r"""() => {
         const r = el.getBoundingClientRect();
         return r.width > 10 && r.height > 10;
     };
-    for (const sel of selectors) {
-        const el = document.querySelector(sel);
-        if (isVis(el)) {
-            el.setAttribute('data-ca-cookie', '1');
-            return (el.innerText || el.value || sel).replace(/\s+/g, ' ').trim().slice(0, 40);
+    const acceptRe = /^(?:✓\s*)?(accept|accept all|accept all cookies|accept cookies|accept & continue|accept and continue|allow all|allow all cookies|allow cookies|i agree|yes, i agree|agree|agree & continue|agree to all|got it|ok, got it|i understand|consent)$/i;
+    const cookieBoxRe = /cookie|consent|gdpr|privacy/i;
+
+    const scanRoot = (root, inShadow) => {
+        for (const sel of selectors) {
+            const el = root.querySelector(sel);
+            if (isVis(el)) {
+                const label = (el.innerText || el.textContent || el.value || sel).replace(/\s+/g, ' ').trim().slice(0, 40);
+                if (inShadow) { el.click(); return { label, clickedInShadow: true }; }
+                el.setAttribute('data-ca-cookie', '1');
+                return { label, clickedInShadow: false };
+            }
         }
-    }
-    const acceptRe = /^(accept all|accept all cookies|accept cookies|allow all|allow all cookies|allow cookies|i agree|agree & continue|accept|got it|ok, got it)$/i;
-    for (const el of document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')) {
-        if (!isVis(el)) continue;
-        const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-        if (txt && acceptRe.test(txt)) {
-            el.setAttribute('data-ca-cookie', '1');
-            return txt;
+        for (const el of root.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')) {
+            if (!isVis(el)) continue;
+            const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+            if (!txt || txt.length > 45) continue;
+            const inCookieBox = !!el.closest('[class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [class*="gdpr" i], [id*="gdpr" i], [role="dialog"]');
+            if (acceptRe.test(txt) || (inCookieBox && (/^(ok|okay|continue|yes)$/i.test(txt) || (cookieBoxRe.test(el.className + ' ' + el.id) && /accept|allow|agree/i.test(txt))))) {
+                if (inShadow) { el.click(); return { label: txt, clickedInShadow: true }; }
+                el.setAttribute('data-ca-cookie', '1');
+                return { label: txt, clickedInShadow: false };
+            }
         }
-    }
-    return '';
+        for (const host of root.querySelectorAll('*')) {
+            if (host.shadowRoot) {
+                const hit = scanRoot(host.shadowRoot, true);
+                if (hit) return hit;
+            }
+        }
+        return null;
+    };
+    return scanRoot(document, false);
 }"""
 
 
@@ -707,9 +723,14 @@ def _click_marked_cookie(driver) -> bool:
             return False
         el = els[0]
         try:
-            el.click()
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});", el)
+            time.sleep(0.25)
+            ActionChains(driver).move_to_element(el).pause(0.2).click().perform()
         except Exception:
-            driver.execute_script("arguments[0].click();", el)
+            try:
+                el.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", el)
         return True
     except Exception:
         return False
@@ -720,11 +741,12 @@ def accept_cookies_if_present(driver, say_fn=None, label: str = "") -> bool:
     prefix = f"{label} " if label else ""
     try:
         hit = _eval_js(driver, _ACCEPT_COOKIES_JS)
-        if hit and _click_marked_cookie(driver):
-            if say_fn:
-                say_fn(f"{prefix}🍪 Accepted cookies (clicked '{hit}')")
-            time.sleep(0.5)
-            return True
+        if isinstance(hit, dict) and hit.get("label"):
+            if hit.get("clickedInShadow") or _click_marked_cookie(driver):
+                if say_fn:
+                    say_fn(f"{prefix}🍪 Accepted cookies (clicked '{hit['label']}')")
+                time.sleep(0.5)
+                return True
     except Exception:
         pass
 
@@ -735,11 +757,11 @@ def accept_cookies_if_present(driver, say_fn=None, label: str = "") -> bool:
             try:
                 driver.switch_to.frame(fr)
                 hit = _eval_js(driver, _ACCEPT_COOKIES_JS)
-                clicked = bool(hit and _click_marked_cookie(driver))
+                clicked = bool(isinstance(hit, dict) and hit.get("label") and (hit.get("clickedInShadow") or _click_marked_cookie(driver)))
                 driver.switch_to.default_content()
                 if clicked:
                     if say_fn:
-                        say_fn(f"{prefix}🍪 Accepted cookies in iframe (clicked '{hit}')")
+                        say_fn(f"{prefix}🍪 Accepted cookies in iframe (clicked '{hit['label']}')")
                     time.sleep(0.5)
                     return True
             except Exception:
@@ -887,7 +909,7 @@ def advance_to_next_google_page(
     _wait_ready(driver, 25.0)
     if stop_event is not None and stop_event.is_set():
         raise AuditStopped()
-    _dismiss_consent(driver)
+    _dismiss_consent(driver, say_fn=say)
     reason = detect_google_block(driver)
     if reason:
         raise ProxyBlocked(reason)
@@ -1573,6 +1595,7 @@ def _wander_target_site(
     # Initial slow scroll down & up on the landing page
     say(f"{worker_label} 👇 Scrolling landing page slowly down and up...")
     slow_scroll_page(down_steps=3, up_steps=2)
+    accept_cookies_if_present(driver, say_fn=say, label=worker_label)
 
     clicks_done = 0
     while time.monotonic() < wander_deadline:
@@ -1817,7 +1840,7 @@ def _execute_worker_task(
                 except SeleniumError as nav_err:
                     raise ProxyBlocked(f"Google navigation error: {str(nav_err)[:160]}")
                 check_stop()
-                _dismiss_consent(driver)
+                _dismiss_consent(driver, say_fn=say, label=f"[Win #{worker_id + 1}]")
                 reason = detect_google_block(driver)
                 if reason:
                     raise ProxyBlocked(reason)
