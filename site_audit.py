@@ -285,12 +285,17 @@ def create_chrome_driver(
     opts.accept_insecure_certs = True
     opts.add_experimental_option("excludeSwitches", ["enable-automation"])
     opts.add_experimental_option("useAutomationExtension", False)
+    driver_path, browser_path = _resolve_chrome_paths()
+    major_match = re.search(r"[/\\](\d{2,3})\.\d+\.\d+\.\d+[/\\]", driver_path or "")
+    chrome_major = major_match.group(1) if major_match else "131"
+    synced_ua = re.sub(r"Chrome/\d+(?:\.\d+)*", f"Chrome/{chrome_major}.0.0.0", ua)
+
     opts.add_experimental_option("mobileEmulation", {
         "deviceMetrics": {"width": w, "height": h, "pixelRatio": pr},
-        "userAgent": ua,
+        "userAgent": synced_ua,
+        "clientHints": {"platform": "Android", "mobile": True},
     })
 
-    driver_path, browser_path = _resolve_chrome_paths()
     if browser_path and not opts.binary_location:
         opts.binary_location = browser_path
     service = ChromeService(executable_path=driver_path) if driver_path else ChromeService()
@@ -305,10 +310,54 @@ def create_chrome_driver(
         except Exception:
             pass
 
+    # Sync mobile User-Agent Chrome version + Client Hints to the actual Chrome binary
+    # so TLS fingerprint, Sec-CH-UA headers, and navigator.userAgent all match 100%.
+    try:
+        real_ver = str(driver.capabilities.get("browserVersion") or "131.0.0.0")
+        major = real_ver.split(".")[0] if real_ver else "131"
+        synced_ua = re.sub(r"Chrome/\d+(?:\.\d+)*", f"Chrome/{major}.0.0.0", ua)
+        android_ver = "14" if "Android 14" in synced_ua else ("15" if "Android 15" in synced_ua else "13")
+        driver.execute_cdp_cmd(
+            "Emulation.setUserAgentOverride",
+            {
+                "userAgent": synced_ua,
+                "acceptLanguage": f"{locale},en;q=0.9",
+                "platform": "Linux armv81",
+                "userAgentMetadata": {
+                    "brands": [
+                        {"brand": "Chromium", "version": major},
+                        {"brand": "Google Chrome", "version": major},
+                        {"brand": "Not=A?Brand", "version": "24"},
+                    ],
+                    "fullVersionList": [
+                        {"brand": "Chromium", "version": real_ver},
+                        {"brand": "Google Chrome", "version": real_ver},
+                        {"brand": "Not=A?Brand", "version": "24.0.0.0"},
+                    ],
+                    "platform": "Android",
+                    "platformVersion": f"{android_ver}.0.0",
+                    "architecture": "",
+                    "model": model_name,
+                    "mobile": True,
+                },
+            },
+        )
+    except Exception:
+        pass
+
+    langs_js = json.dumps([locale, "en"] if locale != "en" else ["en-US", "en"])
     try:
         driver.execute_cdp_cmd(
             "Page.addScriptToEvaluateOnNewDocument",
-            {"source": "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"},
+            {
+                "source": f"""
+                    Object.defineProperty(Navigator.prototype, 'webdriver', {{ get: () => undefined }});
+                    Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => {langs_js} }});
+                    Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {{ get: () => 5 }});
+                    if (!window.chrome) window.chrome = {{}};
+                    if (!window.chrome.runtime) window.chrome.runtime = {{}};
+                """
+            },
         )
     except Exception:
         pass
@@ -831,8 +880,8 @@ def human_type_google_search(
     """
     say = say_fn or (lambda _m: None)
     host = (geo or {}).get("google_host") or "www.google.com"
-    gl = (geo or {}).get("gl") or ""
-    home_url = f"https://{host}/?hl=en" + (f"&gl={gl}" if gl else "")
+    # Genuine human mobile search starts on the clean Google homepage (no ?hl=&gl= bot params)
+    home_url = f"https://{host}/"
 
     def check_stop():
         if stop_event is not None and stop_event.is_set():
@@ -847,6 +896,7 @@ def human_type_google_search(
     except SeleniumError as nav_err:
         raise ProxyBlocked(f"Google homepage navigation error: {str(nav_err)[:160]}")
 
+    time.sleep(random.uniform(0.7, 1.3))
     check_stop()
     _dismiss_consent(driver, say_fn=say)
     reason = detect_google_block(driver)
@@ -873,8 +923,11 @@ def human_type_google_search(
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", search_box)
         except Exception:
             pass
-        search_box.click()
-        time.sleep(random.uniform(0.25, 0.5))
+        try:
+            ActionChains(driver).move_to_element(search_box).pause(random.uniform(0.18, 0.35)).click().perform()
+        except Exception:
+            search_box.click()
+        time.sleep(random.uniform(0.3, 0.6))
         try:
             search_box.clear()
         except Exception:
@@ -884,11 +937,11 @@ def human_type_google_search(
             check_stop()
             search_box.send_keys(ch)
             if ch == " ":
-                time.sleep(random.uniform(0.14, 0.26))
+                time.sleep(random.uniform(0.18, 0.32))
             else:
-                time.sleep(random.uniform(0.05, 0.13))
+                time.sleep(random.uniform(0.06, 0.16))
 
-        time.sleep(random.uniform(0.3, 0.6))
+        time.sleep(random.uniform(0.35, 0.7))
         search_box.send_keys(Keys.RETURN)
 
         # Wait for Google to navigate to the search results page
@@ -902,6 +955,7 @@ def human_type_google_search(
                 pass
             time.sleep(0.25)
         _wait_ready(driver, 25.0)
+        time.sleep(random.uniform(0.8, 1.4))
 
     check_stop()
     _dismiss_consent(driver, say_fn=say)
