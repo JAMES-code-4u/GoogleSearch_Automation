@@ -18,9 +18,11 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import logging
+import platform
 import random
 import threading
 import time
+import uuid
 from typing import Optional
 from urllib.parse import quote_plus, urlparse
 
@@ -63,6 +65,17 @@ def _ip_of(proxy: str, details: dict | None) -> str:
 
 
 MAX_COMPUTERS = 50
+
+
+def _machine_seed() -> int:
+    """Stable per-PC seed so even unconfigured PCs vary their source/candidate order."""
+    raw = f"{platform.node()}:{uuid.getnode()}".encode("utf-8", errors="ignore")
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=4).digest(), "big")
+
+
+_MACHINE_SEED = _machine_seed()
+_GEO_CACHE: dict[str, dict] = {}
+_GEO_CACHE_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # Polite source fetching, so many computers on a short schedule (e.g. every
@@ -503,7 +516,8 @@ class FreeProxyManager:
 
         # Keep only proxies whose host belongs to this computer's slot
         candidates = [c for c in found if self._ip_in_my_slot(urlparse(c).hostname or "")]
-        random.shuffle(candidates)
+        rng = random.Random(_MACHINE_SEED ^ int(time.time() // 60))
+        rng.shuffle(candidates)
         return candidates[: self.max_candidates]
 
     # ---------------------------------------------------------- validation
@@ -551,7 +565,7 @@ class FreeProxyManager:
         except Exception:
             pass
 
-        # Step 2: ipify through the proxy, then geo-lookup the IP directly
+        # Step 2: ipify through the proxy, then cached/multi-provider geo lookup
         try:
             r = requests.get(
                 "http://api.ipify.org?format=json",
@@ -562,15 +576,48 @@ class FreeProxyManager:
             )
             if r.ok:
                 ip = r.json().get("ip")
-                # This lookup goes out from this computer's own IP: rate-limit it
-                if ip and IP_API_DIRECT_LIMITER.acquire(timeout=8):
-                    g = requests.get(
-                        f"http://ip-api.com/json/{ip}?fields={_IP_API_FIELDS}", timeout=3
-                    )
-                    if g.status_code == 429:
-                        IP_API_DIRECT_LIMITER.pause(_retry_after_seconds(g) or 60)
-                        return None
-                    geo = g.json()
+                if not ip:
+                    return None
+                with _GEO_CACHE_LOCK:
+                    cached_geo = _GEO_CACHE.get(ip)
+                if cached_geo:
+                    if self._country_allowed(cached_geo.get("countryCode", "")):
+                        return proxy, self._details_from_geo(ip, cached_geo)
+                    return None
+
+                geo = None
+                if IP_API_DIRECT_LIMITER.acquire(timeout=2):
+                    try:
+                        g = requests.get(
+                            f"http://ip-api.com/json/{ip}?fields={_IP_API_FIELDS}", timeout=3
+                        )
+                        if g.status_code == 429:
+                            IP_API_DIRECT_LIMITER.pause(_retry_after_seconds(g) or 60)
+                        elif g.ok:
+                            geo = g.json()
+                    except Exception:
+                        pass
+                # Fallback geo provider so 10 PCs sharing 1 public IP never stall on ip-api 429
+                if not geo or geo.get("status") == "fail":
+                    try:
+                        g2 = requests.get(f"https://ipwho.is/{ip}", timeout=3)
+                        if g2.ok:
+                            d2 = g2.json()
+                            if d2.get("success", True) and d2.get("country_code"):
+                                geo = {
+                                    "country": d2.get("country", ""),
+                                    "countryCode": d2.get("country_code", ""),
+                                    "city": d2.get("city", ""),
+                                    "isp": (d2.get("connection") or {}).get("isp", ""),
+                                    "timezone": (d2.get("timezone") or {}).get("id", ""),
+                                    "lat": d2.get("latitude"),
+                                    "lon": d2.get("longitude"),
+                                }
+                    except Exception:
+                        pass
+                if geo and geo.get("countryCode"):
+                    with _GEO_CACHE_LOCK:
+                        _GEO_CACHE[ip] = geo
                     if self._country_allowed(geo.get("countryCode", "")):
                         return proxy, self._details_from_geo(ip, geo)
         except Exception:

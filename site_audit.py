@@ -16,6 +16,7 @@ from urllib.parse import urlparse, urljoin, quote_plus, parse_qs, unquote
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options as ChromeOptions
+from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -217,6 +218,31 @@ PIXEL_DEVICES = {
 }
 
 
+_DRIVER_INIT_LOCK = threading.Lock()
+_CACHED_DRIVER_PATH: str | None = None
+_CACHED_BROWSER_PATH: str | None = None
+
+
+def _resolve_chrome_paths() -> tuple[str | None, str | None]:
+    """Resolve Chrome & ChromeDriver once per process so concurrent windows launch fast."""
+    global _CACHED_DRIVER_PATH, _CACHED_BROWSER_PATH
+    with _DRIVER_INIT_LOCK:
+        if _CACHED_DRIVER_PATH and os.path.exists(_CACHED_DRIVER_PATH):
+            return _CACHED_DRIVER_PATH, _CACHED_BROWSER_PATH
+        try:
+            from selenium.webdriver.common.selenium_manager import SeleniumManager
+            res = SeleniumManager().binary_paths(["--browser", "chrome"])
+            dp = res.get("driver_path") if isinstance(res, dict) else None
+            bp = res.get("browser_path") if isinstance(res, dict) else None
+            if dp and os.path.exists(dp):
+                _CACHED_DRIVER_PATH = dp
+            if bp and os.path.exists(bp):
+                _CACHED_BROWSER_PATH = bp
+        except Exception:
+            pass
+        return _CACHED_DRIVER_PATH, _CACHED_BROWSER_PATH
+
+
 def create_chrome_driver(
     model_name: str = "Pixel 7",
     proxy: str | None = None,
@@ -238,6 +264,14 @@ def create_chrome_driver(
     opts.add_argument("--no-first-run")
     opts.add_argument("--no-default-browser-check")
     opts.add_argument("--disable-popup-blocking")
+    # Efficiency & smooth 60fps rendering across 5 concurrent windows even when overlapped
+    opts.add_argument("--disable-background-timer-throttling")
+    opts.add_argument("--disable-renderer-backgrounding")
+    opts.add_argument("--disable-backgrounding-occluded-windows")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-extensions")
+    opts.add_argument("--disable-background-networking")
+    opts.add_argument("--mute-audio")
     if win_rect:
         wx, wy, ww, wh = win_rect
         opts.add_argument(f"--window-size={ww},{wh}")
@@ -256,7 +290,11 @@ def create_chrome_driver(
         "userAgent": ua,
     })
 
-    driver = webdriver.Chrome(options=opts)
+    driver_path, browser_path = _resolve_chrome_paths()
+    if browser_path and not opts.binary_location:
+        opts.binary_location = browser_path
+    service = ChromeService(executable_path=driver_path) if driver_path else ChromeService()
+    driver = webdriver.Chrome(service=service, options=opts)
     driver.set_page_load_timeout(page_load_timeout)
     driver.set_script_timeout(30)
 
@@ -2114,16 +2152,12 @@ def _execute_worker_task(
 
 
 def ensure_chromium_available(say_fn=None) -> bool:
-    """Verify Selenium Chrome WebDriver / Chrome browser is available (managed by Selenium Manager)."""
-    try:
-        from selenium.webdriver.common.selenium_manager import SeleniumManager
-        opts = ChromeOptions()
-        res = SeleniumManager().binary_paths(["--browser", "chrome"])
-        if res and res.get("driver_path") and os.path.exists(res["driver_path"]):
-            return True
-    except Exception as e:
-        if say_fn:
-            say_fn(f"⚙️ Selenium Manager will resolve Chrome/ChromeDriver automatically on first launch ({e})")
+    """Resolve and cache Chrome / ChromeDriver once before concurrent workers launch."""
+    dp, bp = _resolve_chrome_paths()
+    if dp and os.path.exists(dp):
+        return True
+    if say_fn:
+        say_fn("⚙️ Selenium Manager will resolve Chrome/ChromeDriver automatically on first launch.")
     return True
 
 
