@@ -185,6 +185,7 @@ class App(tk.Tk):
         self.proxy_manager.set_slot(number, total)
         self.computer_number_var = tk.StringVar(value=str(number))
         self.total_computers_var = tk.StringVar(value=str(total))
+        self.DEFAULT_TARGET_URLS = ["https://gmp360.in/", "https://corporateactions.in/"]
         self.target_url_var = tk.StringVar(value="https://corporateactions.in/")
         self.keywords_var = tk.StringVar(value="corporate actions, ai, financial data")
         self.search_mode_var = tk.BooleanVar(value=True)
@@ -561,7 +562,14 @@ class App(tk.Tk):
         self._field_label(target_head, "Target Website URL").pack(side="left")
         self.target_domain_lbl = tk.Label(target_head, text="", bg=C["card"], fg=C["primary"], font=(FONT_SEMI, 8))
         self.target_domain_lbl.pack(side="right")
-        ttk.Entry(body, textvariable=self.target_url_var).pack(fill="x", pady=(4, 10))
+        self.target_url_combo = ttk.Combobox(
+            body,
+            textvariable=self.target_url_var,
+            values=self.DEFAULT_TARGET_URLS,
+            state="normal",
+        )
+        self.target_url_combo.pack(fill="x", pady=(4, 10))
+        self.target_url_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_target_display())
         self.target_url_var.trace_add("write", lambda *_: self._update_target_display())
 
         kw_head = tk.Frame(body, bg=C["card"])
