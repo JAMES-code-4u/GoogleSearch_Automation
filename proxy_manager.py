@@ -64,6 +64,51 @@ def _ip_of(proxy: str, details: dict | None) -> str:
     )
 
 
+def _source_label(url: str) -> str:
+    """Short human-readable name for a proxy source URL."""
+    u = (url or "").lower()
+    if "proxifly" in u:
+        return "proxifly/IN" if "/in/" in u else "proxifly/global"
+    if "proxyscrape.com/v2" in u:
+        proto = "https" if "protocol=https" in u else "http"
+        return f"proxyscrape-v2/{proto}"
+    if "proxyscrape.com/v3" in u:
+        return "proxyscrape-v3/IN" if "country=in" in u else "proxyscrape-v3"
+    if "geonode.com" in u:
+        page = "p2" if "page=2" in u else "p1"
+        scope = "IN" if "country=in" in u else "global"
+        return f"geonode-{page}/{scope}"
+    if "proxy-list.download" in u:
+        proto = "https" if "type=https" in u else "http"
+        scope = "/IN" if "country=in" in u else ""
+        return f"proxy-list.download/{proto}{scope}"
+    if "openproxylist.xyz" in u:
+        return "openproxylist.xyz"
+    if "vakhov" in u:
+        return "vakhov"
+    if "kangproxy" in u:
+        return "KangProxy"
+    if "mmpx12" in u:
+        return "mmpx12"
+    if "thespeedx" in u:
+        return "TheSpeedX"
+    if "monosans" in u:
+        return "monosans"
+    if "ercindedeoglu" in u:
+        return "ErcinDedeoglu"
+    if "clarketm" in u:
+        return "clarketm"
+    if "sunny9577" in u:
+        return "sunny9577"
+    if "roosterkid" in u:
+        return "roosterkid"
+    if "zaeem20" in u:
+        return "Zaeem20"
+    if "prxchk" in u:
+        return "prxchk"
+    return urlparse(url).netloc or url[:30]
+
+
 MAX_COMPUTERS = 50
 
 
@@ -471,16 +516,23 @@ class FreeProxyManager:
         return SOURCE_CACHE.stale(url)
 
     def _fetch_sources(self, sources: list[str], found: set[str], line_limit: int | None = None,
-                       max_age: float = SOURCE_CACHE_TTL):
+                       max_age: float = SOURCE_CACHE_TTL, source_map: dict[str, str] | None = None):
+        map_lock = threading.Lock()
+
         def fetch(url: str):
             try:
                 items = self._source_items(url, max_age)
-                found.update(items[:line_limit] if line_limit else items)
+                chosen = items[:line_limit] if line_limit else items
+                with map_lock:
+                    found.update(chosen)
+                    if source_map is not None:
+                        for c in chosen:
+                            source_map.setdefault(c, url)
             except Exception:
                 pass
 
         # A few at a time, so one computer never fires every request at once
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sources), 3)) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(len(sources), 1), 3)) as ex:
             list(ex.map(fetch, sources))
 
     def _sources_for_slot(self, sources: list[str]) -> tuple[list[str], list[str]]:
@@ -502,35 +554,115 @@ class FreeProxyManager:
         secondary = [u for u in rotated if u not in primary_set]
         return primary, secondary
 
-    def scrape_candidates(self, max_age: float = SOURCE_CACHE_TTL) -> list[str]:
+    def _sources_for_window(
+        self,
+        sources: list[str],
+        worker_id: int | None = None,
+        worker_count: int = 1,
+    ) -> tuple[list[str], list[str]]:
+        """
+        Assign each concurrent window its own distinct proxy source(s).
+        Combines slot offset (for multi-PC runs) with window partitioning so no two
+        windows running side-by-side fetch from the same primary source.
+        """
+        if not sources:
+            return [], []
+        if worker_id is None or worker_count <= 1:
+            return self._sources_for_slot(sources)
+
+        wid = worker_id % worker_count
+        # Rotate sources by device slot so different PCs also start at different feeds
+        slot_rotated = [sources[(self.slot_index + k) % len(sources)] for k in range(len(sources))]
+        primary = [slot_rotated[i] for i in range(wid, len(slot_rotated), worker_count)]
+        if not primary:
+            primary = [slot_rotated[wid % len(slot_rotated)]]
+        primary_set = set(primary)
+        # Secondary fallback rotated uniquely per (slot, window)
+        fb_start = (self.slot_index + wid + 1) % len(sources)
+        fb_rotated = [sources[(fb_start + k) % len(sources)] for k in range(len(sources))]
+        secondary = [u for u in fb_rotated if u not in primary_set]
+        return primary, secondary
+
+    def describe_window_sources(self, worker_id: int, worker_count: int = 1) -> list[str]:
+        """Short labels of the primary proxy sources assigned to a specific window."""
+        sources = self.INDIA_SOURCES if self.mode == MODE_LOCAL else self.GLOBAL_SOURCES
+        primary, _ = self._sources_for_window(sources, worker_id=worker_id, worker_count=worker_count)
+        return [_source_label(u) for u in primary]
+
+    def scrape_candidates(
+        self,
+        max_age: float = SOURCE_CACHE_TTL,
+        worker_id: int | None = None,
+        worker_count: int = 1,
+    ) -> list[str]:
+        candidates, _ = self.scrape_candidates_with_sources(
+            max_age=max_age, worker_id=worker_id, worker_count=worker_count
+        )
+        return candidates
+
+    def scrape_candidates_with_sources(
+        self,
+        max_age: float = SOURCE_CACHE_TTL,
+        worker_id: int | None = None,
+        worker_count: int = 1,
+    ) -> tuple[list[str], dict[str, str]]:
         found: set[str] = set()
+        source_map: dict[str, str] = {}
 
         if self.mode == MODE_LOCAL:
-            primary_in, secondary_in = self._sources_for_slot(self.INDIA_SOURCES)
-            self._fetch_sources(primary_in, found, max_age=max_age)
+            primary_in, secondary_in = self._sources_for_window(
+                self.INDIA_SOURCES, worker_id=worker_id, worker_count=worker_count
+            )
+            self._fetch_sources(primary_in, found, max_age=max_age, source_map=source_map)
             my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
-            if my_slot_count < 80 and secondary_in:
-                self._fetch_sources(secondary_in, found, max_age=max_age)
+            # Only touch secondary lists if this window's own dedicated sources are sparse
+            min_primary = 35 if worker_id is not None else 80
+            if my_slot_count < min_primary and secondary_in:
+                self._fetch_sources(
+                    secondary_in[:4] if worker_id is not None else secondary_in,
+                    found,
+                    max_age=max_age,
+                    source_map=source_map,
+                )
                 my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
-            # Top up from this device's assigned global lists (validation still enforces IN-only)
-            if my_slot_count < 120:
-                primary_gl, secondary_gl = self._sources_for_slot(self.GLOBAL_SOURCES)
-                self._fetch_sources(primary_gl, found, line_limit=800, max_age=max_age)
+            # Top up from this window's assigned global lists (validation still enforces IN-only)
+            min_global = 60 if worker_id is not None else 120
+            if my_slot_count < min_global:
+                primary_gl, secondary_gl = self._sources_for_window(
+                    self.GLOBAL_SOURCES, worker_id=worker_id, worker_count=worker_count
+                )
+                self._fetch_sources(primary_gl, found, line_limit=800, max_age=max_age, source_map=source_map)
                 my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
-                if my_slot_count < 120 and secondary_gl:
-                    self._fetch_sources(secondary_gl[:4], found, line_limit=500, max_age=max_age)
+                if my_slot_count < min_global and secondary_gl:
+                    self._fetch_sources(
+                        secondary_gl[:3] if worker_id is not None else secondary_gl[:4],
+                        found,
+                        line_limit=500,
+                        max_age=max_age,
+                        source_map=source_map,
+                    )
         else:
-            primary_gl, secondary_gl = self._sources_for_slot(self.GLOBAL_SOURCES)
-            self._fetch_sources(primary_gl, found, line_limit=1500, max_age=max_age)
+            primary_gl, secondary_gl = self._sources_for_window(
+                self.GLOBAL_SOURCES, worker_id=worker_id, worker_count=worker_count
+            )
+            self._fetch_sources(primary_gl, found, line_limit=1500, max_age=max_age, source_map=source_map)
             my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
-            if my_slot_count < 150 and secondary_gl:
-                self._fetch_sources(secondary_gl, found, line_limit=1200, max_age=max_age)
+            min_primary = 60 if worker_id is not None else 150
+            if my_slot_count < min_primary and secondary_gl:
+                self._fetch_sources(
+                    secondary_gl[:4] if worker_id is not None else secondary_gl,
+                    found,
+                    line_limit=1200,
+                    max_age=max_age,
+                    source_map=source_map,
+                )
 
         # Keep only proxies whose host belongs to this computer's slot
         candidates = [c for c in found if self._ip_in_my_slot(urlparse(c).hostname or "")]
-        rng = random.Random(_MACHINE_SEED ^ int(time.time() // 60))
+        wid_seed = (worker_id + 1) * 7919 if worker_id is not None else 0
+        rng = random.Random(_MACHINE_SEED ^ wid_seed ^ int(time.time() // 60))
         rng.shuffle(candidates)
-        return candidates[: self.max_candidates]
+        return candidates[: self.max_candidates], source_map
 
     # ---------------------------------------------------------- validation
 
@@ -555,8 +687,24 @@ class FreeProxyManager:
             return None
 
         proxies_dict = {"http": proxy, "https": proxy}
+        
+        # Rotate through realistic mobile user agents
+        user_agents = [
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36",
+        ]
         headers = {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+            "User-Agent": random.choice(user_agents),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate, br",
+            "DNT": "1",
+            "Connection": "keep-alive",
+            "Upgrade-Insecure-Requests": "1"
         }
 
         # Step 1: ip-api through the proxy (returns exit IP + geo in one call)
@@ -637,17 +785,30 @@ class FreeProxyManager:
 
         return None
 
-    def refresh(self, progress_callback=None, target_valid: int = 15, merge: bool = False,
-                keep_on_empty: bool = False) -> dict:
+    def refresh(
+        self,
+        progress_callback=None,
+        target_valid: int = 15,
+        merge: bool = False,
+        keep_on_empty: bool = False,
+        worker_id: int | None = None,
+        worker_count: int = 1,
+    ) -> dict:
         """
         Fetch candidates and validate proxies for the current mode.
+        When worker_id is provided, fetches strictly from that window's assigned
+        proxy sources and tags every validated proxy with source_worker/source_label.
         merge=True adds the new proxies to the existing pool (used mid-run to top up
         with fresh IPs) instead of replacing it.
         keep_on_empty=True keeps the current pool if this refresh finds nothing
         (e.g. the lists are rate-limited right now) instead of emptying it.
         """
         mode_at_start = self.mode
-        candidates = self.scrape_candidates(max_age=TOPUP_CACHE_TTL if merge else SOURCE_CACHE_TTL)
+        candidates, source_map = self.scrape_candidates_with_sources(
+            max_age=TOPUP_CACHE_TTL if merge else SOURCE_CACHE_TTL,
+            worker_id=worker_id,
+            worker_count=worker_count,
+        )
         if merge:
             with self._lock:
                 known_ips = {_ip_of(p, self._proxy_details.get(p)) for p in self._pool} | set(self._run_used_ips)
@@ -663,6 +824,12 @@ class FreeProxyManager:
                 # The exit IP must also belong to this computer's slot
                 if res and self._ip_in_my_slot(res[1].get("ip", "")):
                     proxy_str, detail = res
+                    src_url = source_map.get(proxy_str, "")
+                    if src_url:
+                        detail["source_url"] = src_url
+                        detail["source_label"] = _source_label(src_url)
+                    if worker_id is not None:
+                        detail["source_worker"] = worker_id
                     valid_proxies.append(proxy_str)
                     details_map[proxy_str] = detail
                     if progress_callback:
@@ -751,16 +918,28 @@ class FreeProxyManager:
             if ip:
                 self._run_used_ips.add(ip)
 
-    def recycle_used_ips(self) -> int:
+    def recycle_used_ips(self, worker_id: int | None = None) -> int:
         """
         Clear the used-IP history (keeping currently in-use IPs locked) so healthy
         pooled IPs can be reused for new cycles when fresh sources are exhausted.
+        When worker_id is given, only recycles proxies fetched for that window.
         Returns the number of recycled proxies now available.
         """
         with self._lock:
-            self._run_used_ips.clear()
-            self._run_used_proxies.clear()
-            return len(self._pool)
+            if worker_id is None:
+                self._run_used_ips.clear()
+                self._run_used_proxies.clear()
+                return len(self._pool)
+            recycled = 0
+            for p in self._pool:
+                d = self._proxy_details.get(p, {})
+                if d.get("source_worker") == worker_id:
+                    ip = _ip_of(p, d)
+                    if p in self._run_used_proxies or ip in self._run_used_ips:
+                        self._run_used_proxies.discard(p)
+                        self._run_used_ips.discard(ip)
+                        recycled += 1
+            return recycled
 
     def acquire_keyword_proxy(self, keyword: str, timeout: float = 15.0) -> Optional[tuple[str, dict]]:
         """
@@ -821,9 +1000,15 @@ class FreeProxyManager:
             self._run_used_ips.clear()
             self._run_used_proxies.clear()
 
-    def acquire_fresh_proxy(self, timeout: float = 5.0) -> Optional[tuple[str, dict]]:
+    def acquire_fresh_proxy(
+        self,
+        timeout: float = 5.0,
+        worker_id: int | None = None,
+    ) -> Optional[tuple[str, dict]]:
         """
         Lease a proxy whose IP has NOT been used by any search in this run.
+        When worker_id is provided, only leases proxies fetched from that window's
+        dedicated proxy sources (source_worker == worker_id).
         Every call returns a different IP; once handed out, an IP is never
         returned again until reset_keyword_assignments(). Returns None when
         no unused IP is left (caller should top up the pool with refresh(merge=True)).
@@ -834,6 +1019,8 @@ class FreeProxyManager:
                 any_unused = False
                 for proxy in self._pool:
                     details = self._proxy_details.get(proxy, {})
+                    if worker_id is not None and details.get("source_worker") != worker_id:
+                        continue
                     ip = _ip_of(proxy, details)
                     if ip in self._run_used_ips or proxy in self._run_used_proxies:
                         continue
@@ -849,12 +1036,13 @@ class FreeProxyManager:
                 return None
             time.sleep(0.3)
 
-    def unused_ip_count(self) -> int:
+    def unused_ip_count(self, worker_id: int | None = None) -> int:
         """How many pool IPs have not been used by a search in this run."""
         with self._lock:
             return sum(
                 1 for p in self._pool
-                if p not in self._run_used_proxies
+                if (worker_id is None or self._proxy_details.get(p, {}).get("source_worker") == worker_id)
+                and p not in self._run_used_proxies
                 and _ip_of(p, self._proxy_details.get(p)) not in self._run_used_ips
             )
 

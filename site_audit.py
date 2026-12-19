@@ -30,6 +30,10 @@ from selenium.common.exceptions import (
 )
 
 from proxy_manager import MODE_LOCAL, build_search_url, context_geo_kwargs, search_profile
+from stealth_enhancements import (
+    wait_for_network_idle,
+    inject_mouse_movements_in_page
+)
 
 BASE_URL = "https://corporateactions.in/"
 ALLOWED_HOSTS = ["corporateactions.in", "www.corporateactions.in"]
@@ -264,12 +268,20 @@ def create_chrome_driver(
     opts.add_argument("--no-first-run")
     opts.add_argument("--no-default-browser-check")
     opts.add_argument("--disable-popup-blocking")
+    # Human-like preferences
+    opts.add_experimental_option("prefs", {
+        "profile.default_content_setting_values.notifications": 2,  # Block notifications
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+        "webrtc.ip_handling_policy": "disable_non_proxied_udp",
+        "webrtc.multiple_routes_enabled": False,
+        "webrtc.nonproxied_udp_enabled": False
+    })
     # Efficiency & smooth 60fps rendering across 5 concurrent windows even when overlapped
     opts.add_argument("--disable-background-timer-throttling")
     opts.add_argument("--disable-renderer-backgrounding")
     opts.add_argument("--disable-backgrounding-occluded-windows")
     opts.add_argument("--disable-dev-shm-usage")
-    opts.add_argument("--disable-extensions")
     opts.add_argument("--disable-background-networking")
     opts.add_argument("--mute-audio")
     if win_rect:
@@ -340,37 +352,6 @@ def create_chrome_driver(
                     "model": model_name,
                     "mobile": True,
                 },
-            },
-        )
-    except Exception:
-        pass
-
-    langs_js = json.dumps([locale, "en"] if locale != "en" else ["en-US", "en"])
-    try:
-        driver.execute_cdp_cmd(
-            "Page.addScriptToEvaluateOnNewDocument",
-            {
-                "source": f"""
-                    Object.defineProperty(Navigator.prototype, 'webdriver', {{ get: () => undefined }});
-                    Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => {langs_js} }});
-                    Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {{ get: () => 5 }});
-                    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {{ get: () => 8 }});
-                    Object.defineProperty(Navigator.prototype, 'deviceMemory', {{ get: () => 8 }});
-                    if (!window.chrome) window.chrome = {{}};
-                    if (!window.chrome.runtime) window.chrome.runtime = {{}};
-                    // Mask Windows desktop GPU with Pixel ARM Mali GPU so Android UA + WebGL match
-                    const patchWebGL = (proto) => {{
-                        if (!proto || !proto.getParameter) return;
-                        const orig = proto.getParameter;
-                        proto.getParameter = function(param) {{
-                            if (param === 37445) return 'ARM';
-                            if (param === 37446) return 'Mali-G715';
-                            return orig.apply(this, arguments);
-                        }};
-                    }};
-                    if (window.WebGLRenderingContext) patchWebGL(WebGLRenderingContext.prototype);
-                    if (window.WebGL2RenderingContext) patchWebGL(WebGL2RenderingContext.prototype);
-                """
             },
         )
     except Exception:
@@ -902,6 +883,10 @@ def human_type_google_search(
             raise AuditStopped()
 
     check_stop()
+    
+    # Add random delay before navigation (like opening a new tab)
+    time.sleep(random.uniform(0.5, 1.2))
+    
     try:
         driver.get(home_url)
         _wait_ready(driver, 25.0)
@@ -910,7 +895,8 @@ def human_type_google_search(
     except SeleniumError as nav_err:
         raise ProxyBlocked(f"Google homepage navigation error: {str(nav_err)[:160]}")
 
-    time.sleep(random.uniform(0.7, 1.3))
+    # Natural pause after page load (reading/orienting)
+    time.sleep(random.uniform(1.2, 2.3))
     check_stop()
     _dismiss_consent(driver, say_fn=say)
     reason = detect_google_block(driver)
@@ -937,32 +923,81 @@ def human_type_google_search(
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", search_box)
         except Exception:
             pass
-        # Natural human warmup: slight mouse movement on homepage before tapping search bar
+        
+        # Natural mouse movement before clicking search box
         try:
-            ActionChains(driver).move_by_offset(random.randint(20, 60), random.randint(15, 45)).pause(
-                random.uniform(0.2, 0.45)
-            ).move_to_element(search_box).pause(random.uniform(0.25, 0.5)).click().perform()
+            # Move cursor around a bit first (natural hesitation)
+            ActionChains(driver).move_by_offset(
+                random.randint(10, 40), 
+                random.randint(10, 40)
+            ).pause(random.uniform(0.15, 0.35)).perform()
+            
+            # Reset mouse position (Selenium limitation workaround)
+            ActionChains(driver).move_by_offset(
+                -random.randint(10, 40), 
+                -random.randint(10, 40)
+            ).perform()
+            
+            # Now move to search box with slight pause
+            ActionChains(driver).move_to_element(search_box).pause(
+                random.uniform(0.3, 0.6)
+            ).click().perform()
         except Exception:
             search_box.click()
-        time.sleep(random.uniform(0.35, 0.7))
+        
+        # Delay after clicking (cursor blinks in input)
+        time.sleep(random.uniform(0.4, 0.8))
+        
         try:
             search_box.clear()
         except Exception:
             pass
 
+        # Type with realistic variable delays
         for idx_ch, ch in enumerate(keyword):
             check_stop()
             search_box.send_keys(ch)
+            
+            # Variable typing speed - more realistic
             if ch == " ":
-                time.sleep(random.uniform(0.20, 0.36))
-            elif idx_ch > 0 and idx_ch % random.randint(4, 7) == 0:
-                # Brief natural thinking pause mid-word
-                time.sleep(random.uniform(0.18, 0.32))
+                # Longer pause after space (natural word break)
+                time.sleep(random.uniform(0.25, 0.45))
+            elif ch in ",.;:!?":
+                # Slight pause after punctuation
+                time.sleep(random.uniform(0.20, 0.38))
+            elif idx_ch > 0 and keyword[idx_ch-1:idx_ch+1].isupper() and idx_ch % 2 == 0:
+                # Caps lock or shift key (slight delay)
+                time.sleep(random.uniform(0.12, 0.25))
+            elif idx_ch > 0 and idx_ch % random.randint(5, 9) == 0:
+                # Occasional mid-word thinking pause
+                time.sleep(random.uniform(0.22, 0.42))
             else:
-                time.sleep(random.uniform(0.07, 0.17))
+                # Normal character typing
+                # 60% fast, 30% medium, 10% slow
+                r = random.random()
+                if r < 0.6:
+                    time.sleep(random.uniform(0.08, 0.15))
+                elif r < 0.9:
+                    time.sleep(random.uniform(0.15, 0.28))
+                else:
+                    time.sleep(random.uniform(0.30, 0.55))
 
-        # Let Google autocomplete settle briefly like a real human before pressing Enter
-        time.sleep(random.uniform(0.7, 1.25))
+        # Let Google autocomplete settle - humans glance at suggestions
+        time.sleep(random.uniform(0.9, 1.6))
+        
+        # Sometimes accidentally click a suggestion, then continue (10% chance)
+        if random.random() < 0.1 and not headless:
+            try:
+                # Move mouse down as if checking suggestions
+                ActionChains(driver).move_by_offset(0, random.randint(30, 60)).pause(
+                    random.uniform(0.2, 0.4)
+                ).perform()
+                time.sleep(random.uniform(0.3, 0.6))
+                # Move back to search box area
+                ActionChains(driver).move_by_offset(0, -random.randint(30, 60)).perform()
+            except Exception:
+                pass
+        
         search_box.send_keys(Keys.RETURN)
 
         # Wait for Google to navigate to the search results page
@@ -976,7 +1011,9 @@ def human_type_google_search(
                 pass
             time.sleep(0.25)
         _wait_ready(driver, 25.0)
-        time.sleep(random.uniform(0.8, 1.4))
+        
+        # Natural pause after results load (looking at page)
+        time.sleep(random.uniform(1.0, 1.8))
 
     check_stop()
     _dismiss_consent(driver, say_fn=say)
@@ -1398,46 +1435,99 @@ def open_marked_target(driver, dest: str | None = None, referer: str | None = No
 
 
 _TOPUP_LOCK = threading.Lock()
+_WORKER_TOPUP_LOCKS: dict[int, threading.Lock] = {}
 TOPUP_BATCH = 15      # how many new proxies to fetch when unused IPs run out
 MAX_TOPUPS_PER_RUN = 50
 
 
-def _lease_fresh_proxy(proxy_manager, say, label: str, stop_event: threading.Event, topups: list):
+def _get_worker_topup_lock(worker_id: int | None) -> threading.Lock:
+    if worker_id is None:
+        return _TOPUP_LOCK
+    with _TOPUP_LOCK:
+        lock = _WORKER_TOPUP_LOCKS.get(worker_id)
+        if lock is None:
+            lock = threading.Lock()
+            _WORKER_TOPUP_LOCKS[worker_id] = lock
+        return lock
+
+
+def _lease_fresh_proxy(
+    proxy_manager,
+    say,
+    label: str,
+    stop_event: threading.Event,
+    topups: list,
+    worker_id: int | None = None,
+    worker_count: int = 1,
+):
     """
     Lease a proxy whose IP has not been used by any earlier search in this cycle.
-    If every IP in the pool has been used, fetch more proxies automatically.
-    If online sources are temporarily exhausted, recycle healthy non-blocked pool
-    IPs (still guaranteeing no two concurrent windows ever share an IP) so the
-    system never runs out of IPs during cycles.
+    When worker_id is provided, each window fetches from and leases exclusively
+    from its own dedicated proxy source(s) without interfering with other windows.
+    If every IP for this window has been used, fetch more from its assigned sources.
     """
     if not hasattr(proxy_manager, "acquire_fresh_proxy"):
         return proxy_manager.acquire_unique_proxy(timeout=15.0)
 
+    src_labels = []
+    if worker_id is not None and hasattr(proxy_manager, "describe_window_sources"):
+        try:
+            src_labels = proxy_manager.describe_window_sources(worker_id, worker_count)
+        except Exception:
+            src_labels = []
+    src_desc = f" from [{', '.join(src_labels)}]" if src_labels else ""
+
+    def _unused_count() -> int:
+        try:
+            return proxy_manager.unused_ip_count(worker_id=worker_id)
+        except TypeError:
+            return proxy_manager.unused_ip_count()
+
+    def _acquire() -> tuple[str, dict] | None:
+        try:
+            return proxy_manager.acquire_fresh_proxy(timeout=3.0, worker_id=worker_id)
+        except TypeError:
+            return proxy_manager.acquire_fresh_proxy(timeout=3.0)
+
+    wlock = _get_worker_topup_lock(worker_id)
     for _ in range(4):
         if stop_event.is_set():
             return None
-        leased = proxy_manager.acquire_fresh_proxy(timeout=3.0)
+        leased = _acquire()
         if leased:
             return leased
-        with _TOPUP_LOCK:
-            if proxy_manager.unused_ip_count() > 0:
+        with wlock:
+            if _unused_count() > 0:
                 continue
             if stop_event.is_set():
                 return None
-            topups[0] += 1
-            say(f"{label} All pooled IPs used — fetching {TOPUP_BATCH} fresh IPs (top-up #{topups[0]})...")
+            with _TOPUP_LOCK:
+                topups[0] += 1
+                tu_num = topups[0]
+            say(f"{label} Fetching {TOPUP_BATCH} fresh IPs{src_desc} (top-up #{tu_num})...")
             try:
-                res = proxy_manager.refresh(target_valid=TOPUP_BATCH, merge=True)
-                say(f"{label} Top-up added {proxy_manager.unused_ip_count()} unused IPs "
+                try:
+                    res = proxy_manager.refresh(
+                        target_valid=TOPUP_BATCH,
+                        merge=True,
+                        worker_id=worker_id,
+                        worker_count=worker_count,
+                    )
+                except TypeError:
+                    res = proxy_manager.refresh(target_valid=TOPUP_BATCH, merge=True)
+                say(f"{label} Top-up added {_unused_count()} unused IPs{src_desc} "
                     f"(pool now {res.get('valid', '?')}).")
             except Exception as err:
                 say(f"{label} Proxy top-up note: {err}")
 
-            # If fresh online sources yielded no unused IPs, recycle healthy pooled IPs
-            if proxy_manager.unused_ip_count() == 0 and hasattr(proxy_manager, "recycle_used_ips"):
-                recycled = proxy_manager.recycle_used_ips()
+            # If fresh online sources yielded no unused IPs for this window, recycle its healthy IPs
+            if _unused_count() == 0 and hasattr(proxy_manager, "recycle_used_ips"):
+                try:
+                    recycled = proxy_manager.recycle_used_ips(worker_id=worker_id)
+                except TypeError:
+                    recycled = proxy_manager.recycle_used_ips()
                 if recycled > 0:
-                    say(f"{label} ♻️ Recycled {recycled} healthy non-blocked IPs so cycles never run out.")
+                    say(f"{label} ♻️ Recycled {recycled} healthy non-blocked IPs{src_desc} so cycles never run out.")
 
     # Final fallback: acquire any currently idle unique IP
     return proxy_manager.acquire_unique_proxy(timeout=12.0)
@@ -1912,7 +2002,13 @@ def _execute_worker_task(
             break
         # Every new search (and every retry) gets an IP never used before in this run
         proxy_tuple = _lease_fresh_proxy(
-            proxy_manager, say, f"[Win #{worker_id + 1}]", stop_event, topups
+            proxy_manager,
+            say,
+            f"[Win #{worker_id + 1}]",
+            stop_event,
+            topups,
+            worker_id=worker_id,
+            worker_count=concurrent_workers,
         )
         if not proxy_tuple:
             if stop_event.is_set():
@@ -1934,9 +2030,11 @@ def _execute_worker_task(
         started = time.monotonic()
 
         try:
+            src_label = proxy_detail.get("source_label") or ""
+            src_tag = f" [src: {src_label}]" if src_label else ""
             say(
                 f"[Win #{worker_id + 1} | {model_name}] Keyword ({task_idx}/{total_tasks}): '{target_kw or 'direct'}' "
-                f"via {ip_kind} IP {proxy_ip} ({proxy_loc})"
+                f"via {ip_kind} IP {proxy_ip} ({proxy_loc}){src_tag}"
             )
 
             driver = create_chrome_driver(
