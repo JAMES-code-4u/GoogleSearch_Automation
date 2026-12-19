@@ -17,6 +17,7 @@ hiddenimports = [
     'site_audit',
     'proxy_manager',
     'search_keywords',
+    'stealth_enhancements',
 ]
 
 for pkg in ['selenium', 'customtkinter', 'PIL']:

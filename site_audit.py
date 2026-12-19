@@ -1949,6 +1949,96 @@ def _run_window_wander_worker(
         raise err_holder[0]
 
 
+_POSTHOG_TAG_JS = r"""
+const payload = arguments[0] || {};
+if (window.__qa_ph_tagged) return "already_tagged";
+const applyTag = (ph) => {
+    try {
+        if (typeof ph.register === "function") {
+            ph.register({
+                traffic_type: "qa_automation",
+                qa_worker: payload.worker || "",
+                qa_computer: payload.computer || "",
+                qa_keyword: payload.keyword || "",
+            });
+        }
+        if (typeof ph.capture === "function") {
+            ph.capture("qa_automation_visit", {
+                traffic_type: "qa_automation",
+                run_type: "automation",
+                keyword: payload.keyword || "",
+                worker: payload.worker || "",
+                computer: payload.computer || "",
+                device_model: payload.device_model || "",
+                proxy_ip: payload.proxy_ip || "",
+                source: payload.source || "google_organic",
+            });
+        }
+        window.__qa_ph_tagged = true;
+        return true;
+    } catch (e) {
+        return false;
+    }
+};
+if (window.posthog && typeof window.posthog.capture === "function") {
+    return applyTag(window.posthog) ? "tagged" : "error";
+}
+// PostHog may still be loading asynchronously; poll quietly in background for up to 8s
+if (!window.__qa_ph_polling) {
+    window.__qa_ph_polling = true;
+    let tries = 0;
+    const timer = setInterval(() => {
+        tries += 1;
+        if (window.__qa_ph_tagged || tries > 32) {
+            clearInterval(timer);
+            return;
+        }
+        if (window.posthog && typeof window.posthog.capture === "function") {
+            if (applyTag(window.posthog)) clearInterval(timer);
+        }
+    }, 250);
+}
+return "polling";
+"""
+
+
+def _tag_posthog_session(
+    driver,
+    allowed_hosts,
+    *,
+    keyword: str,
+    worker_label: str,
+    computer_label: str,
+    device_model: str,
+    proxy_ip: str,
+    search_first: bool,
+    say_fn=None,
+) -> None:
+    """
+    Tag the target site's PostHog session (register traffic_type='qa_automation' +
+    capture 'qa_automation_visit'). Runs ONLY on allowed target hosts, never on Google.
+    """
+    try:
+        cur = driver.current_url or ""
+        if not is_allowed_site(cur, allowed_hosts):
+            return
+        payload = {
+            "keyword": keyword or "",
+            "worker": worker_label,
+            "computer": computer_label or "",
+            "device_model": device_model,
+            "proxy_ip": proxy_ip,
+            "source": "google_organic" if search_first else "direct",
+        }
+        result = driver.execute_script(_POSTHOG_TAG_JS, payload)
+        if say_fn and result == "tagged":
+            say_fn(f"{worker_label} 📊 Tagged PostHog session (qa_automation_visit | keyword='{keyword or 'direct'}')")
+        elif say_fn and result == "polling":
+            say_fn(f"{worker_label} 📊 Waiting for PostHog to load so session can be tagged (qa_automation_visit)...")
+    except Exception:
+        pass
+
+
 def _execute_worker_task(
     worker_id: int,
     task_idx: int,
@@ -1968,6 +2058,7 @@ def _execute_worker_task(
     topups: list | None = None,
     headless: bool = False,
     target_info: dict | None = None,
+    computer_label: str = "",
 ) -> bool:
     stop_event = stop_event or threading.Event()
     topups = topups if topups is not None else [0]
@@ -2162,6 +2253,18 @@ def _execute_worker_task(
             final_url = driver.current_url
             if not is_allowed_site(final_url, allowed):
                 raise RuntimeError(f"Domain mismatch / external redirect detected: {final_url}")
+
+            _tag_posthog_session(
+                driver,
+                allowed,
+                keyword=target_kw,
+                worker_label=f"[Win #{worker_id + 1}]",
+                computer_label=computer_label,
+                device_model=model_name,
+                proxy_ip=proxy_ip,
+                search_first=search_first,
+                say_fn=say,
+            )
 
             title = driver.title
             status = 200 if found_site else "loaded"
@@ -2505,6 +2608,7 @@ def run_site_audit(
                 topups=topups,
                 headless=headless,
                 target_info=target_info,
+                computer_label=computer_label,
             )
 
             task_queue.task_done()
