@@ -136,7 +136,8 @@ TOPUP_CACHE_TTL = 120         # mid-run top-up: lists may be re-read after 2 min
 SOURCE_STALE_MAX = 3600       # a paused list may serve a copy up to 1 h old
 SOURCE_BACKOFF_BASE = 60      # first pause after a failure (seconds)
 SOURCE_BACKOFF_MAX = 1800     # longest pause (30 min)
-SOURCE_FETCH_JITTER = 1.5     # random delay before each list request (seconds)
+SOURCE_FETCH_JITTER = 0.15    # small random delay before each list request (seconds)
+SOURCE_HTTP_TIMEOUT = 4.0     # fail fast on slow/dead proxy-list endpoints
 _RATE_LIMIT_STATUSES = {403, 408, 425, 429, 500, 502, 503, 504}
 
 
@@ -497,9 +498,10 @@ class FreeProxyManager:
             return cached
         if SOURCE_CACHE.cooling_down(url) > 0:
             return SOURCE_CACHE.stale(url)
-        time.sleep(random.uniform(0, SOURCE_FETCH_JITTER))
+        if SOURCE_FETCH_JITTER > 0:
+            time.sleep(random.uniform(0, SOURCE_FETCH_JITTER))
         try:
-            r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+            r = requests.get(url, timeout=SOURCE_HTTP_TIMEOUT, headers={"User-Agent": "Mozilla/5.0"})
         except Exception:
             wait = SOURCE_CACHE.fail(url)
             log.info("proxy list %s unreachable; pausing it %.0fs", url, wait)
@@ -531,8 +533,8 @@ class FreeProxyManager:
             except Exception:
                 pass
 
-        # A few at a time, so one computer never fires every request at once
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(len(sources), 1), 3)) as ex:
+        # Fetch assigned sources concurrently so windows start fast
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(len(sources), 1), 8)) as ex:
             list(ex.map(fetch, sources))
 
     def _sources_for_slot(self, sources: list[str]) -> tuple[list[str], list[str]]:
@@ -616,28 +618,28 @@ class FreeProxyManager:
             self._fetch_sources(primary_in, found, max_age=max_age, source_map=source_map)
             my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
             # Only touch secondary lists if this window's own dedicated sources are sparse
-            min_primary = 35 if worker_id is not None else 80
+            min_primary = 20 if worker_id is not None else 80
             if my_slot_count < min_primary and secondary_in:
                 self._fetch_sources(
-                    secondary_in[:4] if worker_id is not None else secondary_in,
+                    secondary_in[:2] if worker_id is not None else secondary_in,
                     found,
                     max_age=max_age,
                     source_map=source_map,
                 )
                 my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
             # Top up from this window's assigned global lists (validation still enforces IN-only)
-            min_global = 60 if worker_id is not None else 120
+            min_global = 40 if worker_id is not None else 120
             if my_slot_count < min_global:
                 primary_gl, secondary_gl = self._sources_for_window(
                     self.GLOBAL_SOURCES, worker_id=worker_id, worker_count=worker_count
                 )
-                self._fetch_sources(primary_gl, found, line_limit=800, max_age=max_age, source_map=source_map)
+                self._fetch_sources(primary_gl, found, line_limit=500 if worker_id is not None else 800, max_age=max_age, source_map=source_map)
                 my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
                 if my_slot_count < min_global and secondary_gl:
                     self._fetch_sources(
-                        secondary_gl[:3] if worker_id is not None else secondary_gl[:4],
+                        secondary_gl[:2] if worker_id is not None else secondary_gl[:4],
                         found,
-                        line_limit=500,
+                        line_limit=400 if worker_id is not None else 500,
                         max_age=max_age,
                         source_map=source_map,
                     )
@@ -647,12 +649,12 @@ class FreeProxyManager:
             )
             self._fetch_sources(primary_gl, found, line_limit=1500, max_age=max_age, source_map=source_map)
             my_slot_count = sum(1 for c in found if self._ip_in_my_slot(urlparse(c).hostname or ""))
-            min_primary = 60 if worker_id is not None else 150
+            min_primary = 40 if worker_id is not None else 150
             if my_slot_count < min_primary and secondary_gl:
                 self._fetch_sources(
-                    secondary_gl[:4] if worker_id is not None else secondary_gl,
+                    secondary_gl[:2] if worker_id is not None else secondary_gl,
                     found,
-                    line_limit=1200,
+                    line_limit=800 if worker_id is not None else 1200,
                     max_age=max_age,
                     source_map=source_map,
                 )
@@ -662,7 +664,8 @@ class FreeProxyManager:
         wid_seed = (worker_id + 1) * 7919 if worker_id is not None else 0
         rng = random.Random(_MACHINE_SEED ^ wid_seed ^ int(time.time() // 60))
         rng.shuffle(candidates)
-        return candidates[: self.max_candidates], source_map
+        limit = min(self.max_candidates, 300) if worker_id is not None else self.max_candidates
+        return candidates[:limit], source_map
 
     # ---------------------------------------------------------- validation
 
@@ -707,12 +710,15 @@ class FreeProxyManager:
             "Upgrade-Insecure-Requests": "1"
         }
 
+        # Fast timeout so dead proxies fail immediately and fast live IPs win
+        probe_timeout = min(self.timeout, 2.0)
+
         # Step 1: ip-api through the proxy (returns exit IP + geo in one call)
         try:
             r = requests.get(
                 f"http://ip-api.com/json?fields={_IP_API_FIELDS}",
                 proxies=proxies_dict,
-                timeout=self.timeout,
+                timeout=probe_timeout,
                 headers=headers,
                 verify=False,
             )
@@ -722,6 +728,8 @@ class FreeProxyManager:
                     if self._country_allowed(data.get("countryCode", "")):
                         return proxy, self._details_from_geo(data["query"], data)
                     return None  # reachable but wrong country for this mode
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError, requests.exceptions.ConnectionError):
+            return None  # dead/unreachable proxy — skip Step 2 immediately
         except Exception:
             pass
 
@@ -730,7 +738,7 @@ class FreeProxyManager:
             r = requests.get(
                 "http://api.ipify.org?format=json",
                 proxies=proxies_dict,
-                timeout=self.timeout,
+                timeout=probe_timeout,
                 headers=headers,
                 verify=False,
             )
@@ -746,10 +754,10 @@ class FreeProxyManager:
                     return None
 
                 geo = None
-                if IP_API_DIRECT_LIMITER.acquire(timeout=2):
+                if IP_API_DIRECT_LIMITER.acquire(timeout=0.5):
                     try:
                         g = requests.get(
-                            f"http://ip-api.com/json/{ip}?fields={_IP_API_FIELDS}", timeout=3
+                            f"http://ip-api.com/json/{ip}?fields={_IP_API_FIELDS}", timeout=2
                         )
                         if g.status_code == 429:
                             IP_API_DIRECT_LIMITER.pause(_retry_after_seconds(g) or 60)
@@ -760,7 +768,7 @@ class FreeProxyManager:
                 # Fallback geo provider so 10 PCs sharing 1 public IP never stall on ip-api 429
                 if not geo or geo.get("status") == "fail":
                     try:
-                        g2 = requests.get(f"https://ipwho.is/{ip}", timeout=3)
+                        g2 = requests.get(f"https://ipwho.is/{ip}", timeout=2)
                         if g2.ok:
                             d2 = g2.json()
                             if d2.get("success", True) and d2.get("country_code"):
@@ -817,7 +825,9 @@ class FreeProxyManager:
         valid_proxies = []
         details_map = {}
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as ex:
+        val_start = time.monotonic()
+        deadline_s = 6.0 if worker_id is not None else 20.0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(self.workers, max(len(candidates), 1))) as ex:
             futures = [ex.submit(self._validate_one, p) for p in candidates]
             for f in concurrent.futures.as_completed(futures):
                 res = f.result()
@@ -837,6 +847,9 @@ class FreeProxyManager:
                     if len(valid_proxies) >= target_valid:
                         ex.shutdown(wait=False, cancel_futures=True)
                         break
+                if time.monotonic() - val_start >= deadline_s:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
 
         with self._lock:
             if self.mode != mode_at_start:

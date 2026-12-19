@@ -1436,7 +1436,8 @@ def open_marked_target(driver, dest: str | None = None, referer: str | None = No
 
 _TOPUP_LOCK = threading.Lock()
 _WORKER_TOPUP_LOCKS: dict[int, threading.Lock] = {}
-TOPUP_BATCH = 15      # how many new proxies to fetch when unused IPs run out
+TOPUP_BATCH = 15      # how many new proxies to fetch for shared top-ups
+WIN_TOPUP_BATCH = 6   # smaller fast batch per window so Chrome launches quickly
 MAX_TOPUPS_PER_RUN = 50
 
 
@@ -1504,17 +1505,18 @@ def _lease_fresh_proxy(
             with _TOPUP_LOCK:
                 topups[0] += 1
                 tu_num = topups[0]
-            say(f"{label} Fetching {TOPUP_BATCH} fresh IPs{src_desc} (top-up #{tu_num})...")
+            batch_size = WIN_TOPUP_BATCH if worker_id is not None else TOPUP_BATCH
+            say(f"{label} Fetching {batch_size} fresh IPs{src_desc} (top-up #{tu_num})...")
             try:
                 try:
                     res = proxy_manager.refresh(
-                        target_valid=TOPUP_BATCH,
+                        target_valid=batch_size,
                         merge=True,
                         worker_id=worker_id,
                         worker_count=worker_count,
                     )
                 except TypeError:
-                    res = proxy_manager.refresh(target_valid=TOPUP_BATCH, merge=True)
+                    res = proxy_manager.refresh(target_valid=batch_size, merge=True)
                 say(f"{label} Top-up added {_unused_count()} unused IPs{src_desc} "
                     f"(pool now {res.get('valid', '?')}).")
             except Exception as err:
